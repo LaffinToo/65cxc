@@ -1,0 +1,23 @@
+// 01_basic.cxc — Basic CxC Variables, Types, and Packet Definition
+module BasicDemo
+
+// Define the Tier 1 Data Context Packet
+packet BasicState {
+    w:val_a,
+    w:val_b,
+    w:result,
+    w:flags
+}
+
+export step run {
+    val_a = 10
+    val_b = 25
+
+    // Arithmetic expressions
+    result = val_a + val_b * 2
+
+    // Bitwise operations
+    flags = (val_a & 0x0F) | 0x80
+
+    return result
+}

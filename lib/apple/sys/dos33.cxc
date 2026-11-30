@@ -1,0 +1,29 @@
+module AppleDos33;
+
+// Verified Apple II DOS 3.3 System Vectors
+extern step dos_warm: 0x03D0; // DOS 3.3 Warm Restart Vector
+extern step dos_cold: 0x03D3; // DOS 3.3 Cold Restart Vector
+extern step rwts:     0x03D9; // RWTS (Read/Write Track Sector) Subroutine
+
+// Standard DOS 3.3 RWTS Command Codes
+table b RWTS_CMDS[5] = [
+    0x00, // CMD_SEEK
+    0x01, // CMD_READ
+    0x02, // CMD_WRITE
+    0x03, // Reserved
+    0x04  // CMD_FORMAT
+];
+
+export func warm_start() {
+    dos_warm();
+}
+
+export func cold_start() {
+    dos_cold();
+}
+
+export func call_rwts(iob_ptr) {
+    _AX = iob_ptr;
+    rwts();
+    return _A;
+}

@@ -1,0 +1,54 @@
+// =============================================================================
+// loader_0800.cxc — Apple // DOS 3.3 Interactive Loader & IDE Launcher
+// =============================================================================
+// Author  : Luis Espinoza (Laffin) <laffintoo@gmail.com>
+// Target  : Apple // DOS 3.3 & cx65 Virtual Computer
+// Purpose : Displays resident memory architecture and launches the
+//           CxC Native IDE Engine at $2000 (CALL 8192).
+//
+// Memory Architecture:
+//   * $0800        : Applesoft BASIC Anchor (Must Remain $00)
+//   * $0900..$09FF : Zero-Page Save/Restore Buffer (256 bytes)
+//   * $0A00..$1FFF : Compiled Target Code (CALL 2560 / BRUN PROG.B)
+//   * $2000..$3FFF : IDE Engine (CALL 8192 / BRUN IDE)
+//   * $4000..$4FFF : C Source Buffer (BLOAD PROG.C,A$4000)
+//   * $5000..$53FF : Companion Library Buffer (LIB.CLIB)
+//   * $5400..$57FF : Library Index Buffer (LIB.IDX)
+//   * $6800..$8FFF : Native Compiler (CXC / cxc_oc)
+//   * $9600..$BFFF : Apple DOS 3.3 Protected Memory
+// =============================================================================
+module Loader0800
+
+packet LoaderState {
+    ide_entry:  r0,
+    status:     r1
+}
+
+// Native IDE Entry Point ($2000 / CALL 8192)
+extern step launch_ide: 0x2000;
+
+step show_instructions {
+    println("==================================================")
+    println("  CXC-C NATIVE DEVELOPMENT WORKBENCH & IDE       ")
+    println("==================================================")
+    println("Memory Architecture:")
+    println("  * Applesoft Anchor   : $0800 (Reserved $00)")
+    println("  * ZP Save/Restore    : $0900..$09FF")
+    println("  * Compiled Target    : $0A00 (CALL 2560 / BRUN)")
+    println("  * IDE Engine         : $2000 (CALL 8192)")
+    println("  * C Source Buffer    : $4000 (BLOAD PROG.C,A$4000)")
+    println("  * Companion Library  : $5000 (LIB.CLIB)")
+    println("  * Library Index      : $5400 (LIB.IDX)")
+    println("  * Native Compiler    : $6800 (CXC / cxc_oc)")
+    println("  * DOS 3.3 Ceiling    : $9600 (HIMEM Protected)")
+    println("--------------------------------------------------")
+    println("Launching CxC Native IDE at $2000...")
+    println("==================================================")
+}
+
+export step main {
+    show_instructions()
+
+    // Transfer execution to Native IDE Engine at $2000
+    launch_ide()
+}

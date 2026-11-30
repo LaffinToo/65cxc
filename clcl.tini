@@ -1,0 +1,15 @@
+# ==============================================================================
+# Lineage Metadata Manifest for cxc
+# ==============================================================================
+
+[Project]
+name = cxc
+version = 2.11.5
+description = High-Level Assembler (HLA) & 6502 Substrate Compiler
+author = Luis Espinoza
+license = MIT
+author_hash = 95b7aa19cf0ff86c8e13f09028ffe7fad73ff9f6ef77fbb510abe5462133e99a
+project_hash = 36fbf7d47dd7e5ec7fc7ee992abbf6e22d17e0422a1fe69a645bed3562abe9bf
+lineage_hash = 0b2ff97f4727fc8e01f7e83c033fe8bd7e77f7207d87e17b3033f3ff7c9ff847
+code_hash = 7257fb5ed2fff7eed7fbffcf9ebff5f2a64ff272fec3f601c9e3ef1b0427e13e
+author_sig = 9955a32c24d7e6a0045be2c820a7e52e03b3fd986e8bf44a121bf0dbb2b3f59c

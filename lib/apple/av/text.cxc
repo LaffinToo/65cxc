@@ -1,0 +1,44 @@
+module AppleText;
+
+export func set_text_mode() {
+    b:d = *b:0xC051;
+}
+
+export func set_graphics_mode() {
+    b:d = *b:0xC050;
+}
+
+export func set_full_screen() {
+    b:d = *b:0xC052;
+}
+
+export func set_mixed_screen() {
+    b:d = *b:0xC053;
+}
+
+export func select_page1() {
+    b:d = *b:0xC054;
+}
+
+export func select_page2() {
+    b:d = *b:0xC055;
+}
+
+export func key_pressed() {
+    b:k = *b:0xC000;
+    if (k >= 128) {
+        return 1;
+    }
+    return 0;
+}
+
+export func read_key() {
+    while (1) {
+        b:k = *b:0xC000;
+        if (k >= 128) {
+            b:d = *b:0xC010; // Clear keyboard strobe
+            return k & 0x7F;
+        }
+    }
+    return 0;
+}

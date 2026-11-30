@@ -1,0 +1,30 @@
+// array_strings.cxc — Demonstrating Native Arrays and Static String Literals
+module ArrayDemo
+
+packet GameState {
+    board[9]: 0,     // 9 elements starting at offset +0
+    cursor:   18,    // offset +18
+    score:    20     // offset +20
+}
+
+extern step conio_clrscr: 0x0010;
+extern step conio_cputs:  0x0015; // _A = string pointer
+
+export step run_array_test {
+    conio_clrscr()
+
+    // Pass static string literal directly!
+    conio_cputs("Initializing 3x3 game board with arrays...")
+
+    // Array indexing syntax:
+    board[0] = 10
+    board[1] = 20
+    board[2] = 30
+    board[4] = 99
+
+    cursor = 4
+    score = board[cursor]
+
+    conio_cputs("Array write and read complete!")
+    return score
+}

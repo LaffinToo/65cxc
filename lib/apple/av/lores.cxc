@@ -1,0 +1,45 @@
+module AppleLoRes;
+
+// Verified Apple II Monitor ROM Lo-Res Graphics Routines
+extern step gr:    0xF3E2; // Initialize mixed Lo-Res mode & clear screen
+extern step color: 0xF3A7; // Set plotting color from _A (0..15)
+extern step plot:  0xF249; // Plot point at X=_Y, Y=_A
+extern step hlin:  0xF280; // Horizontal line from X1=_Y to X2=*0x2C at Y=_A
+extern step vlin:  0xF293; // Vertical line from Y1=_A to Y2=*0x2D at X=_Y
+extern step scrn:  0xF252; // Read color of block at X=_Y, Y=_A into _A
+
+export func init_gr() {
+    gr();
+}
+
+export func set_color(c) {
+    _A = c;
+    color();
+}
+
+export func plot_xy(x, y) {
+    _Y = x;
+    _A = y;
+    plot();
+}
+
+export func h_line(x1, x2, y) {
+    *b:0x2C = x2; // Store right X bound at Apple II ZP location $2C
+    _Y = x1;
+    _A = y;
+    hlin();
+}
+
+export func v_line(x, y1, y2) {
+    *b:0x2D = y2; // Store bottom Y bound at Apple II ZP location $2D
+    _Y = x;
+    _A = y1;
+    vlin();
+}
+
+export func read_scrn(x, y) {
+    _Y = x;
+    _A = y;
+    scrn();
+    return _A;
+}

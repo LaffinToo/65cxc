@@ -1,0 +1,467 @@
+// =============================================================================
+// tetris.cxc -- Authentic 1984 Alexey Pajitnov Text-Mode Tetris Homage
+// Specification: v2.11.0 | Machine Profile: "cxcm" / Terminal
+//
+// Faithful recreation of the original 1984 Soviet Elektronika 60 display:
+//   - 10x20 Playfield Matrix
+//   - Pajitnov "<!" and "!>" bracketed walls with " ." dot matrix background
+//   - "[]" Double-Bracket Tetrominoes (I, J, L, O, S, T, Z)
+//   - Real-time Gravity Drop, Collision Detection & Full-Row Clearing
+//   - Non-blocking I/O ('A'=Left, 'D'=Right, 'W'=Rotate, 'S'=Drop, 'Q'=Quit)
+// =============================================================================
+module Tetris1984;
+
+// Console and Terminal Hooks
+extern step clrscr:   0x0010;
+extern step gotoxy:   0x0011;
+extern step cout:     0xFDED;
+extern step crout:    0xFD8E;
+extern step io_kbhit: 0xD004;
+extern step io_getc:  0xD008;
+extern step io_delay: 0x0012;
+
+packet TetrisState {
+    // 10x20 Matrix (200 bytes)
+    b:board[200],
+
+    // Active Piece Coordinates (4 blocks)
+    b:px[4],
+    b:py[4],
+    b:next_px[4],
+    b:next_py[4],
+
+    // Piece State
+    b:cur_type,
+    b:cur_rot,
+    b:piece_x,
+    b:piece_y,
+
+    // Game Metrics
+    w:score,
+    w:lines_cleared,
+    b:game_over,
+    b:quit_requested,
+    w:tick_counter,
+    w:drop_speed,
+
+    // Rendering & Matrix Scratchpad
+    b:draw_x,
+    b:draw_y,
+    w:cell_idx,
+    b:can_move,
+    b:key_in,
+    b:row_full,
+    b:k_idx
+}
+
+// Forward declarations
+step init_game;
+step spawn_piece;
+step test_collision;
+step lock_piece;
+step check_lines;
+step rotate_piece;
+step move_left;
+step move_right;
+step move_down;
+step handle_input;
+step draw_board;
+step game_loop;
+
+// -----------------------------------------------------------------------------
+// Piece Coordinate Definitions
+// Types: 0=I, 1=O, 2=T, 3=S, 4=Z, 5=J, 6=L
+// -----------------------------------------------------------------------------
+step setup_piece_coords {
+    // Base piece offsets relative to (piece_x, piece_y)
+    // I: [][][][]
+    if (cur_type == 0) {
+        px[0] = 0; py[0] = 1;
+        px[1] = 1; py[1] = 1;
+        px[2] = 2; py[2] = 1;
+        px[3] = 3; py[3] = 1;
+        return;
+    }
+    // O: [][]
+    //    [][]
+    if (cur_type == 1) {
+        px[0] = 1; py[0] = 0;
+        px[1] = 2; py[1] = 0;
+        px[2] = 1; py[2] = 1;
+        px[3] = 2; py[3] = 1;
+        return;
+    }
+    // T:  []
+    //   [][][]
+    if (cur_type == 2) {
+        px[0] = 1; py[0] = 0;
+        px[1] = 0; py[1] = 1;
+        px[2] = 1; py[2] = 1;
+        px[3] = 2; py[3] = 1;
+        return;
+    }
+    // S:  [][]
+    //   [][]
+    if (cur_type == 3) {
+        px[0] = 1; py[0] = 0;
+        px[1] = 2; py[1] = 0;
+        px[2] = 0; py[2] = 1;
+        px[3] = 1; py[3] = 1;
+        return;
+    }
+    // Z: [][]
+    //     [][]
+    if (cur_type == 4) {
+        px[0] = 0; py[0] = 0;
+        px[1] = 1; py[1] = 0;
+        px[2] = 1; py[2] = 1;
+        px[3] = 2; py[3] = 1;
+        return;
+    }
+    // J: []
+    //    [][][]
+    if (cur_type == 5) {
+        px[0] = 0; py[0] = 0;
+        px[1] = 0; py[1] = 1;
+        px[2] = 1; py[2] = 1;
+        px[3] = 2; py[3] = 1;
+        return;
+    }
+    // L:     []
+    //    [][][]
+    if (cur_type == 6) {
+        px[0] = 2; py[0] = 0;
+        px[1] = 0; py[1] = 1;
+        px[2] = 1; py[2] = 1;
+        px[3] = 2; py[3] = 1;
+        return;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Matrix Initialization & Piece Spawning
+// -----------------------------------------------------------------------------
+step init_game {
+    w:i = 0;
+    while (i < 200) {
+        board[i] = 0;
+        i++;
+    }
+
+    score = 0;
+    lines_cleared = 0;
+    game_over = 0;
+    quit_requested = 0;
+    tick_counter = 0;
+    drop_speed = 30; // drop every 30 loop cycles
+
+    cur_type = 0;
+    spawn_piece();
+}
+
+step spawn_piece {
+    piece_x = 3;
+    piece_y = 0;
+    cur_rot = 0;
+    setup_piece_coords();
+
+    // Check if spawn position collides (Game Over)
+    test_collision();
+    if (can_move == 0) {
+        game_over = 1;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Collision Detection
+// Tests if (px[k] + piece_x, py[k] + piece_y) is valid and unblocked.
+// Returns can_move = 1 (valid) or 0 (blocked).
+// -----------------------------------------------------------------------------
+step test_collision {
+    can_move = 1;
+    k_idx = 0;
+    while (k_idx < 4) {
+        w:tx = px[k_idx] + piece_x;
+        w:ty = py[k_idx] + piece_y;
+
+        // Wall & Floor Boundaries
+        if (tx < 0 || tx >= 10 || ty < 0 || ty >= 20) {
+            can_move = 0;
+            return;
+        }
+
+        // Occupied Board Cells
+        cell_idx = ty * 10 + tx;
+        if (board[cell_idx] != 0) {
+            can_move = 0;
+            return;
+        }
+
+        k_idx++;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Piece Locking & Line Clearing
+// -----------------------------------------------------------------------------
+step lock_piece {
+    k_idx = 0;
+    while (k_idx < 4) {
+        w:tx = px[k_idx] + piece_x;
+        w:ty = py[k_idx] + piece_y;
+        cell_idx = ty * 10 + tx;
+        board[cell_idx] = cur_type + 1;
+        k_idx++;
+    }
+
+    score = score + 10;
+    check_lines();
+
+    // Cycle to next piece type (0..6)
+    cur_type = (cur_type + 1) % 7;
+    spawn_piece();
+}
+
+step check_lines {
+    w:y = 19;
+    while (1) { // counts 19..0; breaks at 0 (w can't go negative)
+        row_full = 1;
+        w:x = 0;
+        while (x < 10) {
+            cell_idx = y * 10 + x;
+            if (board[cell_idx] == 0) {
+                row_full = 0;
+            }
+            x++;
+        }
+
+        if (row_full != 0) {
+            lines_cleared++;
+            score = score + 100;
+
+            // Collapse rows down
+            w:cy = y;
+            while (cy > 0) {
+                w:cx = 0;
+                while (cx < 10) {
+                    w:src_idx = (cy - 1) * 10 + cx;
+                    w:dst_idx = cy * 10 + cx;
+                    board[dst_idx] = board[src_idx];
+                    cx++;
+                }
+                cy--;
+            }
+
+            // Clear top row
+            w:cx = 0;
+            while (cx < 10) {
+                board[cx] = 0;
+                cx++;
+            }
+
+            // Recheck current row since it now has row above it
+            y++;
+        }
+
+        if (y == 0) { break; }
+        y--;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Piece Rotation & Movement
+// -----------------------------------------------------------------------------
+step rotate_piece {
+    // 'O' piece doesn't rotate
+    if (cur_type == 1) {
+        return;
+    }
+
+    // Backup current coordinates
+    next_px[0] = px[0]; next_py[0] = py[0];
+    next_px[1] = px[1]; next_py[1] = py[1];
+    next_px[2] = px[2]; next_py[2] = py[2];
+    next_px[3] = px[3]; next_py[3] = py[3];
+
+    // 'I' piece toggles between horizontal and vertical
+    if (cur_type == 0) {
+        if (cur_rot == 0) {
+            px[0] = 2; py[0] = 0;
+            px[1] = 2; py[1] = 1;
+            px[2] = 2; py[2] = 2;
+            px[3] = 2; py[3] = 3;
+            cur_rot = 1;
+        } else {
+            px[0] = 0; py[0] = 1;
+            px[1] = 1; py[1] = 1;
+            px[2] = 2; py[2] = 1;
+            px[3] = 3; py[3] = 1;
+            cur_rot = 0;
+        }
+
+        test_collision();
+        if (can_move == 0) {
+            px[0] = next_px[0]; py[0] = next_py[0];
+            px[1] = next_px[1]; py[1] = next_py[1];
+            px[2] = next_px[2]; py[2] = next_py[2];
+            px[3] = next_px[3]; py[3] = next_py[3];
+            cur_rot = 1 - cur_rot;
+        }
+        return;
+    }
+
+    // Clockwise 90-degree rotation: (new_x = 2 - y, new_y = x)
+    k_idx = 0;
+    while (k_idx < 4) {
+        b:ox = px[k_idx];
+        b:oy = py[k_idx];
+        px[k_idx] = 2 - oy;
+        py[k_idx] = ox;
+        k_idx++;
+    }
+
+    test_collision();
+    if (can_move == 0) {
+        // Revert on collision
+        px[0] = next_px[0]; py[0] = next_py[0];
+        px[1] = next_px[1]; py[1] = next_py[1];
+        px[2] = next_px[2]; py[2] = next_py[2];
+        px[3] = next_px[3]; py[3] = next_py[3];
+    }
+}
+
+step move_left {
+    piece_x--;
+    test_collision();
+    if (can_move == 0) {
+        piece_x++;
+    }
+}
+
+step move_right {
+    piece_x++;
+    test_collision();
+    if (can_move == 0) {
+        piece_x--;
+    }
+}
+
+step move_down {
+    piece_y++;
+    test_collision();
+    if (can_move == 0) {
+        piece_y--;
+        lock_piece();
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Non-blocking Input Handling
+// -----------------------------------------------------------------------------
+step handle_input {
+    _AX = io_kbhit();
+    if (_AX != 0) {
+        _AX = io_getc();
+        key_in = _AX & 255;
+
+        // 'a' or 'A': Left
+        if (key_in == 97 || key_in == 65) { move_left(); draw_board(); }
+        // 'd' or 'D': Right
+        if (key_in == 100 || key_in == 68) { move_right(); draw_board(); }
+        // 'w' or 'W' or Space (32): Rotate
+        if (key_in == 119 || key_in == 87 || key_in == 32) { rotate_piece(); draw_board(); }
+        // 's' or 'S': Soft drop
+        if (key_in == 115 || key_in == 83) { move_down(); draw_board(); }
+        // 'q' or 'Q': Quit
+        if (key_in == 113 || key_in == 81) { quit_requested = 1; }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Authentic 1984 Pajitnov Terminal Board Renderer
+// -----------------------------------------------------------------------------
+step draw_board {
+    clrscr();
+
+    print("      T E T R I S  ( 1 9 8 4 )\n");
+    print("  ==============================\n");
+
+    draw_y = 0;
+    while (draw_y < 20) {
+        print("  <!"); // Left boundary wall
+
+        draw_x = 0;
+        while (draw_x < 10) {
+            // Check if cell is part of active falling piece
+            b:is_active = 0;
+            k_idx = 0;
+            while (k_idx < 4) {
+                if (px[k_idx] + piece_x == draw_x && py[k_idx] + piece_y == draw_y) {
+                    is_active = 1;
+                }
+                k_idx++;
+            }
+
+            cell_idx = draw_y * 10 + draw_x;
+            if (is_active != 0 || board[cell_idx] != 0) {
+                print("[]"); // Authentic double-bracket tetromino
+            } else {
+                print(" ."); // Authentic Pajitnov dot-matrix grid
+            }
+
+            draw_x++;
+        }
+
+        print("!>"); // Right boundary wall
+
+        // Side Information Panel
+        if (draw_y == 2)  { print("   SCORE : "); print(score); }
+        if (draw_y == 4)  { print("   LINES : "); print(lines_cleared); }
+        if (draw_y == 8)  { print("   CONTROLS:"); }
+        if (draw_y == 9)  { print("     [A] Left    [D] Right"); }
+        if (draw_y == 10) { print("     [W] Rotate  [S] Drop"); }
+        if (draw_y == 11) { print("     [Q] Quit"); }
+
+        println();
+        draw_y++;
+    }
+
+    print("  <!====================!>\n"); // Bottom floor
+}
+
+// -----------------------------------------------------------------------------
+// Main Game Engine Loop
+// -----------------------------------------------------------------------------
+step game_loop {
+    init_game();
+    draw_board();
+
+    // Run game until game over, user quit, or demo completion (1000 ticks)
+    while (game_over == 0 && quit_requested == 0 && tick_counter < 1000) {
+        handle_input();
+
+        tick_counter++;
+        if (tick_counter % drop_speed == 0) {
+            move_down();
+            draw_board();
+        }
+
+        io_delay(25);
+    }
+
+    println();
+    print("=================================================================\n");
+    if (game_over != 0) {
+        print("                    G A M E   O V E R                    \n");
+    } else {
+        print("               T E T R I S   S E S S I O N               \n");
+    }
+    print("  * Final Score : "); print(score); println();
+    print("  * Lines Made  : "); print(lines_cleared); println();
+    print("=================================================================\n");
+}
+
+export step run {
+    game_loop();
+    return 0;
+}

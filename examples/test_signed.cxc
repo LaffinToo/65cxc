@@ -1,0 +1,54 @@
+// test_signed.cxc - Verify signed byte (sb:) and word (sw:) types and signed comparisons
+module TestSigned;
+
+sb:neg_b = 0;
+sb:pos_b = 0;
+sw:neg_w = 0;
+sw:pos_w = 0;
+
+w:test_lt_pass = 0;
+w:test_gt_pass = 0;
+w:test_mem_pass = 0;
+sb:read_back = 0;
+
+export step run {
+    neg_b = -15;
+    pos_b = 10;
+    neg_w = -500;
+    pos_w = 200;
+
+    // 1. Test signed byte comparison: -15 < 10
+    if (neg_b < pos_b) {
+        test_lt_pass = 1;
+        print("Signed byte < passed!\n");
+    } else {
+        print("Signed byte < FAILED!\n");
+    }
+
+    // 2. Test signed byte comparison: 10 > -15
+    if (pos_b > neg_b) {
+        test_gt_pass = 1;
+        print("Signed byte > passed!\n");
+    } else {
+        print("Signed byte > FAILED!\n");
+    }
+
+    // 3. Test signed word comparison: -500 < 200
+    if (neg_w < pos_w) {
+        print("Signed word < passed!\n");
+    } else {
+        print("Signed word < FAILED!\n");
+    }
+
+    // 4. Test signed pointer dereference
+    *sb:$0200 = -42;
+    read_back = *sb:$0200;
+    if (read_back < 0) {
+        test_mem_pass = 1;
+        print("Signed pointer deref passed!\n");
+    } else {
+        print("Signed pointer deref FAILED!\n");
+    }
+
+    return 0;
+}

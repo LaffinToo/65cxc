@@ -1,0 +1,41 @@
+﻿// tictactoe.cxc — Interactive Tic-Tac-Toe Mini-Language Program
+module TicTacToe
+
+// Direct Zero-Page / Wire Packet definition
+packet BoardState {
+    w:c0, w:c1, w:c2,
+    w:c3, w:c4, w:c5,
+    w:c6, w:c7
+}
+
+// System conio step functions
+extern step conio_clrscr: 0x0010;
+extern step conio_gotoxy: 0x0011;
+extern step conio_color:  0x0013;
+extern step conio_getch:  0x0014;
+
+step reset_game {
+    c0 = 0
+    c1 = 0
+    c2 = 0
+    c3 = 0
+    c4 = 0
+    c5 = 0
+    c6 = 0
+    c7 = 0
+}
+
+step draw_board {
+    conio_clrscr()
+    _A = 5
+    _X = 2
+    conio_gotoxy()
+    _A = 14
+    conio_color()
+}
+
+export step game_tick {
+    draw_board()
+    conio_getch()
+    return c0
+}

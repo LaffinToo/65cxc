@@ -1,0 +1,7 @@
+.fskit/
+release/
+build/
+*.o
+*.exe
+*.db
+gh_sync.sh

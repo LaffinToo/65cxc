@@ -1,0 +1,46 @@
+// test_packet_tables.cxc - Structured packet tables in ROM and RAM with dot syntax
+module PacketTableTest
+
+// Define packet layout structure
+packet Point {
+    b:x,
+    b:y
+}
+
+// 1. Instantiate structured table in ROM
+table Point enemies[4] = [
+    10, 20,
+    30, 40,
+    50, 60,
+    70, 80
+]
+
+// 2. Instantiate array in RAM
+packet Point pts[4]
+
+// Context state for tracking results
+packet State {
+    w:e1_y,
+    w:e2_x,
+    w:pt1_x,
+    w:pt1_y,
+    w:sum
+}
+
+export step run {
+    // Read from ROM table with dot syntax
+    e1_y = enemies[1].y
+    e2_x = enemies[2].x
+
+    // Write to RAM array with dot syntax
+    pts[1].x = 15
+    pts[1].y = 25
+
+    // Read back from RAM array
+    pt1_x = pts[1].x
+    pt1_y = pts[1].y
+
+    sum = e1_y + e2_x + pt1_x + pt1_y
+
+    return sum
+}

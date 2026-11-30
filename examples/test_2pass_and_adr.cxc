@@ -1,0 +1,43 @@
+// test_2pass_and_adr.cxc - Test 2-pass compilation, a: prefix, and $ hex table initializers
+module Test2Pass
+
+table:w vectors = [
+    { "cout", $FDED, a:cout },
+    { "cin",  $FD0C, a:cin }
+];
+
+b:my_val = 42;
+w:my_fn_addr = 0;
+w:my_var_addr = 0;
+w:tbl_str = 0;
+w:tbl_rom = 0;
+w:tbl_fn = 0;
+
+export step run {
+    // 1. Take address of variable
+    my_var_addr = a:my_val;
+
+    // 2. Take address of forward-declared function
+    my_fn_addr = a:cout;
+
+    // 3. Read table values populated during Pass 2
+    tbl_str = vectors[0];
+    tbl_rom = vectors[1];
+    tbl_fn  = vectors[2];
+
+    // 4. Call forward function
+    cout();
+
+    return 0;
+}
+
+func cout() {
+    _A = 65;
+    print("cout called, _A=");
+    print(_A);
+    println();
+}
+
+func cin() {
+    _A = 0;
+}

@@ -1,0 +1,662 @@
+// =============================================================================
+// cxci.cxc -- Self-Hosted Native In-Memory 65C02 CxC Interpreter (CXCI)
+// Direct In-Memory Script Execution & Diagnostic Engine.
+// No compilation, no AST, no optimization.
+// Direct memory access (*b:addr, *w:addr).
+// =============================================================================
+module CxCI_Self;
+
+packet InterpState {
+    // Lookup tables for single-character operators and keyword hashes
+    table b op_chars[12] = [ 43, 45, 42, 47, 59, 40, 41, 123, 125, 44, 58, 61 ],
+    table b op_tokens[12] = [ 20, 21, 22, 23, 44, 40, 41, 42,  43,  45, 47, 24 ],
+    // Keyword hashes: step(2684), func(61164), return(24416), if(3567), while(14425), cout(12603), break(40741), export(54722), table(64104)
+    table w kw_hashes[9] = [ 2684, 61164, 24416, 3567, 14425, 12603, 40741, 54722, 64104 ],
+
+    // Symbol table (up to 32 variables / functions)
+    w:sym_hashes[32],
+    w:sym_vals[32],
+    b:sym_sizes[32],
+    b:sym_is_func[32],
+    w:sym_entry_ptrs[32],
+
+    // Function call stack (up to 16 nested calls)
+    w:call_stack[16]
+}
+
+// Forward declarations
+step next_char;
+step skip_ws;
+step next_token;
+step find_or_add_sym;
+step eval_expr;
+step exec_stmt;
+step skip_block;
+export step run;
+export step interpret;
+
+// In-memory script source location
+w:srccode  = $4000;
+w:src_addr = $4000;
+
+export step set_source {
+    srccode  = _AX;
+    src_addr = _AX;
+    return srccode;
+}
+
+// Interpreter runtime registers
+*w:src_ptr;
+*b:cur_ch;
+*b:tk;
+*w:tok_val;
+*w:tok_hash;
+*b:idx;
+*b:sym_count;
+*b:decl_size;
+*w:cur_sym_val;
+*b:cur_sym_size;
+*b:call_sp;
+*b:returning;
+*w:ret_val;
+*b:breaking;
+*w:steps_run;
+*w:expr_val;
+*w:term_val;
+*b:cur_op;
+*w:target_addr;
+*b:target_sz;
+*w:loop_entry_ptr;
+*w:cond_res;
+*w:block_depth;
+*w:fn_call_idx;
+*w:ret_restore_ptr;
+*w:src_copy;
+*w:dst_copy;
+
+// -----------------------------------------------------------------------------
+// Lexer / Scanner Implementation
+// -----------------------------------------------------------------------------
+step next_char {
+    if (src_ptr == 0) {
+        cur_ch = 0;
+        return;
+    }
+    cur_ch = *b:src_ptr;
+    if (cur_ch != 0) {
+        src_ptr++;
+    }
+}
+
+step skip_ws {
+    while (cur_ch == 32 || cur_ch == 9 || cur_ch == 10 || cur_ch == 13) {
+        next_char();
+    }
+}
+
+step next_token {
+    skip_ws();
+
+    // Skip '//' line comments
+    while (cur_ch == 47) {
+        next_char();
+        if (cur_ch == 47) {
+            while (cur_ch != 10 && cur_ch != 13 && cur_ch != 0) {
+                next_char();
+            }
+            skip_ws();
+        } else {
+            tk = 23; // '/'
+            return;
+        }
+    }
+
+    if (cur_ch == 0) {
+        tk = 0;
+        return;
+    }
+
+    // Numbers: '0'..'9' (with 0x and $ hex support)
+    if ((cur_ch >= 48 && cur_ch <= 57) || cur_ch == 36) {
+        tok_val = 0;
+        if (cur_ch == 36) { // '$' prefix hex
+            next_char();
+            while ((cur_ch >= 48 && cur_ch <= 57) || (cur_ch >= 65 && cur_ch <= 70) || (cur_ch >= 97 && cur_ch <= 102)) {
+                if (cur_ch >= 97) {
+                    tok_val = (tok_val << 4) + (cur_ch - 87);
+                } else {
+                    if (cur_ch >= 65) {
+                        tok_val = (tok_val << 4) + (cur_ch - 55);
+                    } else {
+                        tok_val = (tok_val << 4) + (cur_ch - 48);
+                    }
+                }
+                next_char();
+            }
+            tk = 1;
+            return;
+        }
+        if (cur_ch == 48) {
+            next_char();
+            if (cur_ch == 120 || cur_ch == 88) { // '0x' prefix hex
+                next_char();
+                while ((cur_ch >= 48 && cur_ch <= 57) || (cur_ch >= 65 && cur_ch <= 70) || (cur_ch >= 97 && cur_ch <= 102)) {
+                    if (cur_ch >= 97) {
+                        tok_val = (tok_val << 4) + (cur_ch - 87);
+                    } else {
+                        if (cur_ch >= 65) {
+                            tok_val = (tok_val << 4) + (cur_ch - 55);
+                        } else {
+                            tok_val = (tok_val << 4) + (cur_ch - 48);
+                        }
+                    }
+                    next_char();
+                }
+                tk = 1;
+                return;
+            }
+        }
+        while (cur_ch >= 48 && cur_ch <= 57) {
+            tok_val = (tok_val << 3) + (tok_val << 1) + (cur_ch - 48);
+            next_char();
+        }
+        tk = 1; // TOK_NUM
+        return;
+    }
+
+    // String / char literal: "..."
+    if (cur_ch == 34) {
+        next_char();
+        tok_val = cur_ch;
+        while (cur_ch != 34 && cur_ch != 0) {
+            next_char();
+        }
+        if (cur_ch == 34) {
+            next_char();
+        }
+        tk = 1; // Treat 1-char string literal as immediate byte
+        return;
+    }
+
+    // Identifiers, CPU registers (_A, _X, _Y), and Keywords
+    if ((cur_ch >= 97 && cur_ch <= 122) || (cur_ch >= 65 && cur_ch <= 90) || cur_ch == 95) {
+        if (cur_ch == 95) {
+            next_char();
+            if (cur_ch == 65) { next_char(); tk = 60; return; } // _A
+            if (cur_ch == 88) { next_char(); tk = 61; return; } // _X
+            if (cur_ch == 89) { next_char(); tk = 62; return; } // _Y
+        }
+        tok_hash = 0;
+        while ((cur_ch >= 97 && cur_ch <= 122) || (cur_ch >= 65 && cur_ch <= 90) || (cur_ch >= 48 && cur_ch <= 57) || cur_ch == 95) {
+            tok_hash = ((tok_hash << 5) + tok_hash + cur_ch);
+            next_char();
+        }
+        // Check 'b' (98) and 'w' (119) size prefixes with colon
+        if (tok_hash == 98 && cur_ch == 58)  { next_char(); tk = 51; return; } // b:
+        if (tok_hash == 119 && cur_ch == 58) { next_char(); tk = 52; return; } // w:
+
+        // Check keywords table
+        idx = 0;
+        while (idx < 9) {
+            if (tok_hash == kw_hashes[idx]) {
+                if (idx == 0 || idx == 1) { tk = 3; return; } // step or func -> TOK_FUNC
+                if (idx == 2) { tk = 4; return; } // return
+                if (idx == 3) { tk = 5; return; } // if
+                if (idx == 4) { tk = 6; return; } // while
+                if (idx == 5) { tk = 7; return; } // cout
+                if (idx == 6) { tk = 8; return; } // break
+                if (idx == 7) { next_token(); return; } // export -> skip to next token
+                if (idx == 8) { tk = 9; return; } // table
+            }
+            idx++;
+        }
+        tk = 2; // TOK_IDENT
+        return;
+    }
+
+    // Check '++' (30) and '--' (31)
+    if (cur_ch == 43) {
+        next_char();
+        if (cur_ch == 43) { next_char(); tk = 30; return; }
+        tk = 20; // '+'
+        return;
+    }
+    if (cur_ch == 45) {
+        next_char();
+        if (cur_ch == 45) { next_char(); tk = 31; return; }
+        tk = 21; // '-'
+        return;
+    }
+
+    // Check '==' (32) and '!=' (33)
+    if (cur_ch == 61) {
+        next_char();
+        if (cur_ch == 61) { next_char(); tk = 32; return; }
+        tk = 24; // '='
+        return;
+    }
+    if (cur_ch == 33) {
+        next_char();
+        if (cur_ch == 61) { next_char(); tk = 33; return; }
+        tk = 0;
+        return;
+    }
+
+    // Single-character operators
+    idx = 0;
+    while (idx < 12) {
+        if (cur_ch == op_chars[idx]) {
+            tk = op_tokens[idx];
+            next_char();
+            return;
+        }
+        idx++;
+    }
+
+    next_char();
+    tk = 0;
+}
+
+step find_or_add_sym {
+    idx = 0;
+    while (idx < sym_count) {
+        if (sym_hashes[idx] == tok_hash) {
+            cur_sym_val  = sym_vals[idx];
+            cur_sym_size = sym_sizes[idx];
+            return;
+        }
+        idx++;
+    }
+    sym_hashes[sym_count]     = tok_hash;
+    sym_vals[sym_count]       = 0;
+    sym_sizes[sym_count]      = decl_size;
+    sym_is_func[sym_count]    = 0;
+    sym_entry_ptrs[sym_count] = 0;
+    cur_sym_val               = 0;
+    cur_sym_size              = decl_size;
+    idx                       = sym_count;
+    sym_count++;
+}
+
+// -----------------------------------------------------------------------------
+// Interactive Direct Expression Evaluation
+// -----------------------------------------------------------------------------
+step eval_expr {
+    expr_val = 0;
+
+    // Unrestricted PEEK: *b:addr (byte) or *w:addr (word)
+    if (tk == 22) { // '*'
+        next_token();
+        target_sz = 1;
+        if (tk == 51) { target_sz = 1; next_token(); } // b:
+        if (tk == 52) { target_sz = 2; next_token(); } // w:
+        if (tk == 1) { // *b:$C000 -> PEEK physical address
+            target_addr = tok_val;
+            if (target_sz == 1) {
+                expr_val = *b:target_addr;
+            } else {
+                expr_val = *w:target_addr;
+            }
+            next_token();
+        } else {
+            if (tk == 2) { // *b:ptr -> PEEK address held in pointer variable
+                find_or_add_sym();
+                target_addr = sym_vals[idx];
+                if (target_sz == 1) {
+                    expr_val = *b:target_addr;
+                } else {
+                    expr_val = *w:target_addr;
+                }
+                next_token();
+            }
+        }
+    } else {
+        if (tk == 1) { // Immediate numeric constant
+            expr_val = tok_val;
+            next_token();
+        } else {
+            if (tk == 60) { expr_val = _A; next_token(); }
+            if (tk == 61) { expr_val = _X; next_token(); }
+            if (tk == 62) { expr_val = _Y; next_token(); }
+            if (tk == 2) { // Variable read
+                decl_size = 2;
+                find_or_add_sym();
+                expr_val = sym_vals[idx];
+                next_token();
+            }
+        }
+    }
+
+    // Binary operations: '+', '-', '==', '!='
+    while (tk == 20 || tk == 21 || tk == 32 || tk == 33) {
+        cur_op = tk;
+        next_token();
+        // Right hand side operand
+        term_val = 0;
+        if (tk == 1) {
+            term_val = tok_val;
+            next_token();
+        } else {
+            if (tk == 2) {
+                decl_size = 2;
+                find_or_add_sym();
+                term_val = sym_vals[idx];
+                next_token();
+            }
+        }
+        if (cur_op == 20) { expr_val = expr_val + term_val; }
+        if (cur_op == 21) { expr_val = expr_val - term_val; }
+        if (cur_op == 32) { expr_val = (expr_val == term_val); }
+        if (cur_op == 33) { expr_val = (expr_val != term_val); }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Block Skipper for Control Flow
+// -----------------------------------------------------------------------------
+step skip_block {
+    block_depth = 1;
+    while (block_depth > 0 && tk != 0) {
+        next_token();
+        if (tk == 42) { block_depth++; } // '{'
+        if (tk == 43) { block_depth--; } // '}'
+    }
+    if (tk == 43) { next_token(); }
+}
+
+// -----------------------------------------------------------------------------
+// Interactive Direct Statement Execution (Interpreter Core)
+// -----------------------------------------------------------------------------
+step exec_stmt {
+    steps_run++;
+
+    // 1. CPU Register Statements (_A, _X, _Y)
+    if (tk >= 60 && tk <= 62) {
+        idx = tk;
+        next_token();
+        if (tk == 30) { // ++
+            if (idx == 60) { _A++; }
+            if (idx == 61) { _X++; }
+            if (idx == 62) { _Y++; }
+            next_token();
+            if (tk == 44) { next_token(); }
+            return;
+        }
+        if (tk == 31) { // --
+            if (idx == 60) { _A--; }
+            if (idx == 61) { _X--; }
+            if (idx == 62) { _Y--; }
+            next_token();
+            if (tk == 44) { next_token(); }
+            return;
+        }
+        if (tk == 24) { // '='
+            next_token();
+            eval_expr();
+            if (idx == 60) { _A = expr_val & 255; }
+            if (idx == 61) { _X = expr_val & 255; }
+            if (idx == 62) { _Y = expr_val & 255; }
+            if (tk == 44) { next_token(); }
+            return;
+        }
+    }
+
+    // 2. Unrestricted Direct POKE: *b:addr = expr; or *w:addr = expr;
+    if (tk == 22) { // '*'
+        next_token();
+        target_sz = 1;
+        if (tk == 51) { target_sz = 1; next_token(); } // b:
+        if (tk == 52) { target_sz = 2; next_token(); } // w:
+        if (tk == 1) { // Immediate address target: e.g. *b:$C030 = 0;
+            target_addr = tok_val;
+            next_token();
+            if (tk == 24) { // '='
+                next_token();
+                eval_expr();
+                if (target_sz == 1) {
+                    *b:target_addr = expr_val & 255;
+                } else {
+                    *w:target_addr = expr_val;
+                }
+            }
+            if (tk == 44) { next_token(); }
+            return;
+        } else {
+            if (tk == 2) { // Pointer variable target: e.g. *b:ptr = expr;
+                decl_size = target_sz;
+                find_or_add_sym();
+                target_addr = sym_vals[idx];
+                next_token();
+                if (tk == 24) { // '='
+                    next_token();
+                    eval_expr();
+                    if (target_sz == 1) {
+                        *b:target_addr = expr_val & 255;
+                    } else {
+                        *w:target_addr = expr_val;
+                    }
+                }
+                if (tk == 44) { next_token(); }
+                return;
+            }
+        }
+    }
+
+    // 3. Size-prefixed declaration: b:var, w:var
+    decl_size = 2;
+    if (tk == 51) { decl_size = 1; next_token(); } // b:
+    if (tk == 52) { decl_size = 2; next_token(); } // w:
+
+    // 4. cout(...) built-in -> ROM COUT $FDED
+    if (tk == 7) {
+        next_token();
+        if (tk == 40) { next_token(); }
+        if (tk != 41) {
+            eval_expr();
+            _A = expr_val & 255;
+            // Unrestricted hardware call to Apple II ROM COUT
+            _A = *b:$FDED; 
+        }
+        if (tk == 41) { next_token(); }
+        if (tk == 44) { next_token(); }
+        return;
+    }
+
+    // 5. return expr;
+    if (tk == 4) {
+        next_token();
+        if (tk != 44 && tk != 43) {
+            eval_expr();
+            ret_val = expr_val;
+        }
+        returning = 1;
+        if (tk == 44) { next_token(); }
+        return;
+    }
+
+    // 6. break;
+    if (tk == 8) {
+        next_token();
+        breaking = 1;
+        if (tk == 44) { next_token(); }
+        return;
+    }
+
+    // 7. Variable assignment / function call
+    if (tk == 2) {
+        find_or_add_sym();
+        target_addr = idx;
+        target_sz   = cur_sym_size;
+        next_token();
+
+        if (tk == 40) { // '(' -> Function call: fn();
+            next_token();
+            if (tk == 41) { next_token(); }
+            if (tk == 44) { next_token(); }
+
+            // Execute function if defined
+            fn_call_idx = target_addr;
+            if (sym_is_func[fn_call_idx] != 0 && call_sp < 16) {
+                call_stack[call_sp] = src_ptr;
+                call_sp++;
+                src_ptr = sym_entry_ptrs[fn_call_idx];
+                next_token(); // Load first token of function body
+                while (tk != 43 && tk != 0 && returning == 0) {
+                    exec_stmt();
+                }
+                call_sp--;
+                src_ptr = call_stack[call_sp];
+                returning = 0;
+                next_token();
+            }
+            return;
+        }
+
+        if (tk == 30) { // var++
+            sym_vals[target_addr] = sym_vals[target_addr] + 1;
+            next_token();
+            if (tk == 44) { next_token(); }
+            return;
+        }
+        if (tk == 31) { // var--
+            sym_vals[target_addr] = sym_vals[target_addr] - 1;
+            next_token();
+            if (tk == 44) { next_token(); }
+            return;
+        }
+        if (tk == 24) { // '='
+            next_token();
+            eval_expr();
+            if (target_sz == 1) {
+                sym_vals[target_addr] = expr_val & 255;
+            } else {
+                sym_vals[target_addr] = expr_val;
+            }
+            if (tk == 44) { next_token(); }
+            return;
+        }
+        if (tk == 44) { next_token(); return; }
+    }
+
+    // 8. func / step declaration: record entry pointer and skip body
+    if (tk == 3) {
+        next_token();
+        if (tk == 2) {
+            decl_size = 2;
+            find_or_add_sym();
+            sym_is_func[idx] = 1;
+            next_token();
+        }
+        if (tk == 40) { // '('
+            next_token();
+            while (tk != 41 && tk != 0) { next_token(); }
+            if (tk == 41) { next_token(); }
+        }
+        if (tk == 42) { // '{'
+            sym_entry_ptrs[idx] = src_ptr; // Points immediately inside '{'
+            skip_block();
+        }
+        return;
+    }
+
+    // 9. while (cond) { ... }
+    if (tk == 6) {
+        next_token();
+        if (tk == 40) { next_token(); }
+        loop_entry_ptr = src_ptr; // Points to start of condition
+        eval_expr();
+        cond_res = expr_val;
+        if (tk == 41) { next_token(); }
+        if (tk == 42) { next_token(); }
+
+        while (cond_res != 0 && breaking == 0 && returning == 0 && tk != 0) {
+            while (tk != 43 && tk != 0 && breaking == 0 && returning == 0) {
+                exec_stmt();
+            }
+            if (breaking == 0 && returning == 0) {
+                // Re-evaluate condition
+                src_ptr = loop_entry_ptr;
+                next_token();
+                eval_expr();
+                cond_res = expr_val;
+                if (tk == 41) { next_token(); }
+                if (tk == 42) { next_token(); }
+            }
+        }
+        if (cond_res == 0 || breaking != 0) {
+            breaking = 0;
+            skip_block();
+        }
+        return;
+    }
+
+    // 10. if (cond) { ... }
+    if (tk == 5) {
+        next_token();
+        if (tk == 40) { next_token(); }
+        eval_expr();
+        cond_res = expr_val;
+        if (tk == 41) { next_token(); }
+        if (tk == 42) {
+            if (cond_res != 0) {
+                next_token();
+                while (tk != 43 && tk != 0 && returning == 0 && breaking == 0) {
+                    exec_stmt();
+                }
+                if (tk == 43) { next_token(); }
+            } else {
+                skip_block();
+            }
+        }
+        return;
+    }
+
+    next_token();
+}
+
+// -----------------------------------------------------------------------------
+// Interpreter Driver
+// -----------------------------------------------------------------------------
+export step run {
+    src_ptr   = srccode;
+    cur_ch    = 0;
+    tk        = 0;
+    tok_val   = 0;
+    tok_hash  = 0;
+    sym_count = 0;
+    call_sp   = 0;
+    returning = 0;
+    ret_val   = 0;
+    breaking  = 0;
+    steps_run = 0;
+
+    next_char();
+    next_token();
+
+    while (tk != 0 && returning == 0) {
+        exec_stmt();
+    }
+}
+
+export step interpret {
+    run();
+}
+
+export step stage_src {
+    src_copy = _AX;
+    dst_copy = $4000;
+    while (*b:src_copy) {
+        *b:dst_copy = *b:src_copy;
+        src_copy++;
+        dst_copy++;
+    }
+    *b:dst_copy = 0;
+}
+
+export step main {
+    // Stage and interpret test script with unrestricted peek and poke
+    // *b:$C030 = 0 (click speaker); w:x = 10; x++; return x;
+    _AX = "*b:$C030=0;w:x=10;x++;return x;";
+    stage_src();
+    run();
+}

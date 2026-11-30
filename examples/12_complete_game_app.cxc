@@ -1,0 +1,75 @@
+// 12_complete_game_app.cxc — Interactive Number Guessing Game in CxC
+module GuessGameApp
+
+import "sys/conio.cxc"
+
+packet GameState {
+    w:secret,
+    w:guess,
+    w:attempts,
+    w:won,
+    w:max_tries
+}
+
+// Forward declaration of game stages
+step init_game;
+step process_round;
+step check_victory;
+
+export step main {
+    init_game()
+
+    while (attempts < max_tries && won == 0) {
+        process_round()
+        check_victory()
+    }
+
+    if (won == 1) {
+        print("CONGRATULATIONS! You solved the puzzle!")
+    } else {
+        print("GAME OVER! Better luck next time.")
+    }
+
+    return won
+}
+
+step init_game {
+    print("========================================")
+    print("      CXC PUZZLE CHALLENGE v2.1        ")
+    print("========================================")
+    secret    = 42
+    guess     = 10
+    attempts  = 0
+    won       = 0
+    max_tries = 5
+}
+
+step process_round {
+    attempts = attempts + 1
+    print("Round execution:")
+    print(attempts)
+
+    // Simulate progressive automated player guess logic
+    if (attempts == 1) {
+        guess = 20
+    }
+    if (attempts == 2) {
+        guess = 35
+    }
+    if (attempts == 3) {
+        guess = 42
+    }
+}
+
+step check_victory {
+    if (guess == secret) {
+        won = 1
+        print("Target matched!")
+    } else {
+        if (guess < secret) {
+            print("Higher...")
+        } else {
+            print("Lower...")
+        }
+    }
+}

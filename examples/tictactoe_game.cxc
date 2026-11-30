@@ -1,0 +1,107 @@
+// tictactoe_game.cxc — Interactive Terminal Tic-Tac-Toe Game in CxC
+module TicTacToe
+
+packet BoardState {
+    w:c0, w:c1, w:c2,
+    w:c3, w:c4, w:c5,
+    w:c6, w:c7
+}
+
+// System Conio Service Coordinates
+extern step conio_clrscr: 0x0010;
+extern step conio_gotoxy: 0x0011; // _A = X, _X = Y
+extern step conio_color:  0x0013; // _A = Color
+extern step conio_getch:  0x0014; // returns pressed key in _A
+extern step conio_draw:   0x0015; // custom render helper
+
+step reset_game {
+    c0 = 0
+    c1 = 0
+    c2 = 0
+    c3 = 0
+    c4 = 0
+    c5 = 0
+    c6 = 0
+    c7 = 0
+}
+
+step switch_turn {
+    // If _X is turn, toggle between 1 (X) and 2 (O)
+    if (_X == 1) {
+        _X = 2
+    } else {
+        _X = 1
+    }
+}
+
+// Check for 3-in-a-row win conditions:
+// Returns winner (1 or 2) in _A, or 0 if no winner yet
+step check_win {
+    _A = 0
+
+    // Row 0: c0, c1, c2
+    if (c0 != 0 && c0 == c1 && c1 == c2) {
+        _A = c0
+        return _A
+    }
+
+    // Row 1: c3, c4, c5
+    if (c3 != 0 && c3 == c4 && c4 == c5) {
+        _A = c3
+        return _A
+    }
+
+    // Col 0: c0, c3, c6
+    if (c0 != 0 && c0 == c3 && c3 == c6) {
+        _A = c0
+        return _A
+    }
+
+    // Col 1: c1, c4, c7
+    if (c1 != 0 && c1 == c4 && c4 == c7) {
+        _A = c1
+        return _A
+    }
+
+    // Diagonal: c0, c4
+    if (c0 != 0 && c0 == c4 && c4 != 0) {
+        _A = c0
+        return _A
+    }
+
+    // Diagonal: c2, c4, c6
+    if (c2 != 0 && c2 == c4 && c4 == c6) {
+        _A = c2
+        return _A
+    }
+
+    return _A
+}
+
+// Primary Exported Game Tick Step
+export step game_tick {
+    // 1. Draw screen
+    conio_draw()
+
+    // 2. Poll keyboard input
+    let key = conio_getch()
+
+    // Exit on 'q' or ESC (27)
+    if (key == 113 || key == 27) {
+        return 99 // Quit code
+    }
+
+    // Reset on 'r'
+    if (key == 114) {
+        reset_game()
+        return 0
+    }
+
+    // Check winner
+    check_win()
+    if (_A != 0) {
+        return _A // Return winner code (1 for X, 2 for O)
+    }
+
+    return 0
+}

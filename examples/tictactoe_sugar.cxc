@@ -1,0 +1,31 @@
+﻿// tictactoe_sugar.cxc — Demonstrating Call Argument Sugar & Direct Assigned Calls
+module TicTacToeSugar
+
+packet BoardState {
+    w:c0, w:c1, w:c2,
+    w:c3, w:c4, w:c5,
+    w:c6, w:c7
+}
+
+// Coordinate routines
+extern step conio_clrscr: 0x0010;
+extern step conio_gotoxy: 0x0011; // _A = X, _X = Y
+extern step conio_color:  0x0013; // _A = Color
+extern step conio_getch:  0x0014; // returns key in _A
+
+step draw_screen {
+    conio_clrscr()
+    
+    // Call with inline arguments!
+    conio_gotoxy(5, 2)
+    conio_color(14)
+}
+
+export step game_tick {
+    draw_screen()
+    
+    // Assign directly from coordinate call!
+    let key = conio_getch()
+    
+    return key
+}

@@ -1,0 +1,35 @@
+module AppleProDos;
+
+// Verified ProDOS MLI (Machine Language Interface) Call Vector
+extern step mli: 0xBF00;
+
+// ProDOS System Command Codes
+table b PRODOS_CMDS[20] = [
+    0x65, // CMD_QUIT
+    0xC0, // CMD_CREATE
+    0xC1, // CMD_DESTROY
+    0xC2, // CMD_RENAME
+    0xC3, // CMD_SET_FILE_INFO
+    0xC4, // CMD_GET_FILE_INFO
+    0xC5, // CMD_ON_LINE
+    0xC6, // CMD_SET_PREFIX
+    0xC7, // CMD_GET_PREFIX
+    0xC8, // CMD_OPEN
+    0xC9, // CMD_NEWLINE
+    0xCA, // CMD_READ
+    0xCB, // CMD_WRITE
+    0xCC, // CMD_CLOSE
+    0xCD, // CMD_FLUSH
+    0xCE, // CMD_SET_MARK
+    0xCF, // CMD_GET_MARK
+    0xD0, // CMD_SET_EOF
+    0xD1, // CMD_GET_EOF
+    0xD2  // CMD_SET_BUF
+];
+
+export func call_mli(cmd, param_table_ptr) {
+    _A = cmd;
+    _AX = param_table_ptr;
+    mli();
+    return _A;
+}

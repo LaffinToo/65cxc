@@ -1,0 +1,23 @@
+// hello_6502.cxc — Bare 65C02 Program emitting through Memory-Mapped Streaming I/O
+module Hello65
+
+packet Frame {
+    w:counter,
+    w:max_val,
+    w:result
+}
+
+extern step stream_out: 0xF000;
+
+export step run_counter {
+    counter = 65    // ASCII 'A'
+    max_val = 75    // ASCII 'K'
+
+    while (counter <= max_val) {
+        stream_out()
+        counter = counter + 1
+    }
+
+    result = counter
+    return result
+}

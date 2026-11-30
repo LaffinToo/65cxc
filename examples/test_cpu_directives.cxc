@@ -1,0 +1,40 @@
+// test_cpu_directives.cxc - Test compiler directives and conditionals
+@cpu '6502'
+@machine 'apple2'
+
+module DirectivesTest
+
+@ifcpu '6502'
+packet State {
+    w:cpu_detected,
+    w:machine_detected,
+    w:test_val
+}
+@else
+packet State {
+    w:cpu_detected,
+    w:dummy
+}
+@ifend
+
+export step run {
+@ifcpu '6502'
+    cpu_detected = 6502
+@else
+    cpu_detected = 65816
+@ifend
+
+@ifncpu '65c02'
+    test_val = 1
+@else
+    test_val = 0
+@ifend
+
+@ifmachine 'apple2'
+    machine_detected = 2
+@else
+    machine_detected = 0
+@ifend
+
+    return cpu_detected
+}

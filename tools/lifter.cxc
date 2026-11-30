@@ -1,0 +1,261 @@
+// =============================================================================
+// lifter.cxc -- Host Streaming MOS 6502 to CxC HLA Lifter Tool
+// Specification: v2.11.0 | Machine Profile: "cxcm"
+//
+// Pipeline Usage:
+//   ./cxc --run tools/lifter.cxc < binary.bin > lifted.cxc
+// =============================================================================
+module HostLifter;
+
+extern step cout:     0xFDED;
+extern step crout:    0xFD8E;
+extern step prbyte:   0xFDDA;
+extern step prword:   0xD058;
+extern step cin:      0xFD0C;
+extern step io_kbhit: 0xD004;
+
+packet LifterState {
+    w:lift_pc,
+    w:lift_end,
+    b:lift_op,
+    b:lift_len,
+    w:lift_val,
+
+    // Instruction bytes
+    b:b0,
+    b:b1,
+    b:b2,
+
+    // Stream loader
+    w:load_addr,
+    b:stream_byte
+}
+
+// Forward declarations
+step lift_decode;
+step lift_emit_statement;
+step lift_range;
+
+// -----------------------------------------------------------------------------
+// Opcode Decoder
+// -----------------------------------------------------------------------------
+step lift_decode {
+    b0 = *b:lift_pc;
+    lift_op = b0;
+    lift_len = 1;
+    lift_val = 0;
+
+    // Immediate ($A9 LDA, $A2 LDX, $A0 LDY, $C9 CMP, $E0 CPX, $C0 CPY)
+    if (lift_op == $A9 || lift_op == $A2 || lift_op == $A0 || lift_op == $C9 || lift_op == $E0 || lift_op == $C0) {
+        lift_len = 2;
+        b1 = *b:(lift_pc + 1);
+        lift_val = b1;
+        return;
+    }
+
+    // Zero Page ($A5, $85, $A6, $86, $A4, $84)
+    if (lift_op == $A5 || lift_op == $85 || lift_op == $A6 || lift_op == $86 || lift_op == $A4 || lift_op == $84) {
+        lift_len = 2;
+        b1 = *b:(lift_pc + 1);
+        lift_val = b1;
+        return;
+    }
+
+    // Relative Branch ($F0 BEQ, $D0 BNE, $30 BMI, $10 BPL, $B0 BCS, $90 BCC)
+    if (lift_op == $F0 || lift_op == $D0 || lift_op == $30 || lift_op == $10 || lift_op == $B0 || lift_op == $90) {
+        lift_len = 2;
+        b1 = *b:(lift_pc + 1);
+        if (b1 < $80) {
+            lift_val = lift_pc + 2 + b1;
+        } else {
+            lift_val = lift_pc + 2 + b1 - 256;
+        }
+        return;
+    }
+
+    // Absolute ($AD LDA, $8D STA, $AE LDX, $8E STX, $AC LDY, $8C STY, $4C JMP, $20 JSR)
+    if (lift_op == $AD || lift_op == $8D || lift_op == $AE || lift_op == $8E || lift_op == $AC || lift_op == $8C ||
+        lift_op == $4C || lift_op == $20) {
+        lift_len = 3;
+        b1 = *b:(lift_pc + 1);
+        b2 = *b:(lift_pc + 2);
+        lift_val = b1 | (b2 << 8);
+        return;
+    }
+
+    // Absolute,X ($BD LDA, $9D STA)
+    if (lift_op == $BD || lift_op == $9D) {
+        lift_len = 3;
+        b1 = *b:(lift_pc + 1);
+        b2 = *b:(lift_pc + 2);
+        lift_val = b1 | (b2 << 8);
+        return;
+    }
+
+    return;
+}
+
+// -----------------------------------------------------------------------------
+// CxC HLA Code Reconstruction
+// -----------------------------------------------------------------------------
+step lift_emit_statement {
+    lift_decode();
+
+    print("    ");
+
+    // LDA #imm -> _A = $XX;
+    if (lift_op == $A9) {
+        print("_A = $");
+        _A = lift_val & 255; prbyte();
+        print(";\n");
+        lift_pc = lift_pc + lift_len;
+        return;
+    }
+
+    // LDX #imm -> _X = $XX;
+    if (lift_op == $A2) {
+        print("_X = $");
+        _A = lift_val & 255; prbyte();
+        print(";\n");
+        lift_pc = lift_pc + lift_len;
+        return;
+    }
+
+    // LDY #imm -> _Y = $XX;
+    if (lift_op == $A0) {
+        print("_Y = $");
+        _A = lift_val & 255; prbyte();
+        print(";\n");
+        lift_pc = lift_pc + lift_len;
+        return;
+    }
+
+    // STA abs -> *b:$XXXX = _A;
+    if (lift_op == $8D) {
+        print("*b:$");
+        _A = (lift_val >> 8) & 255; prbyte();
+        _A = lift_val & 255; prbyte();
+        print(" = _A;\n");
+        lift_pc = lift_pc + lift_len;
+        return;
+    }
+
+    // LDA abs,X -> _A = *b:($XXXX + _X);
+    if (lift_op == $BD) {
+        print("_A = *b:($");
+        _A = (lift_val >> 8) & 255; prbyte();
+        _A = lift_val & 255; prbyte();
+        print(" + _X);\n");
+        lift_pc = lift_pc + lift_len;
+        return;
+    }
+
+    // INX -> _X++;
+    if (lift_op == $E8) {
+        print("_X++;\n");
+        lift_pc = lift_pc + lift_len;
+        return;
+    }
+
+    // INY -> _Y++;
+    if (lift_op == $C8) {
+        print("_Y++;\n");
+        lift_pc = lift_pc + lift_len;
+        return;
+    }
+
+    // BEQ target -> if (_A == 0) goto loc_XXXX;
+    if (lift_op == $F0) {
+        print("if (_A == 0) { goto loc_");
+        _A = (lift_val >> 8) & 255; prbyte();
+        _A = lift_val & 255; prbyte();
+        print("; }\n");
+        lift_pc = lift_pc + lift_len;
+        return;
+    }
+
+    // BNE target -> if (_A != 0) goto loc_XXXX;
+    if (lift_op == $D0) {
+        print("if (_A != 0) { goto loc_");
+        _A = (lift_val >> 8) & 255; prbyte();
+        _A = lift_val & 255; prbyte();
+        print("; }\n");
+        lift_pc = lift_pc + lift_len;
+        return;
+    }
+
+    // JMP target -> goto loc_XXXX;
+    if (lift_op == $4C) {
+        print("goto loc_");
+        _A = (lift_val >> 8) & 255; prbyte();
+        _A = lift_val & 255; prbyte();
+        print(";\n");
+        lift_pc = lift_pc + lift_len;
+        return;
+    }
+
+    // RTS -> return;
+    if (lift_op == $60) {
+        print("return;\n");
+        lift_pc = lift_pc + lift_len;
+        return;
+    }
+
+    // Unmapped Opcode Fallback
+    print("// raw: $");
+    _A = b0; prbyte();
+    print(";\n");
+    lift_pc = lift_pc + lift_len;
+    return;
+}
+
+// -----------------------------------------------------------------------------
+// Lift Instruction Range
+// -----------------------------------------------------------------------------
+step lift_range {
+    while (lift_pc < lift_end) {
+        // Emit Label Header
+        print("loc_");
+        _A = (lift_pc >> 8) & 255; prbyte();
+        _A = lift_pc & 255; prbyte();
+        print(":\n");
+
+        lift_emit_statement();
+    }
+    return;
+}
+
+// =============================================================================
+// CLI Entry Point (Host Stream Pipeline)
+// =============================================================================
+
+export step run {
+    load_addr = $0400;
+
+    // Stream raw binary bytes from standard input until EOF
+    io_kbhit();
+    while (_A != 0) {
+        cin();
+        stream_byte = _A;
+        *b:load_addr = stream_byte;
+        load_addr++;
+        if (load_addr >= $C000) { break; } // safety ceiling
+        io_kbhit();
+    }
+
+    if (load_addr > $0400) {
+        print("// =============================================================================\n");
+        print("// Lifted by tools/lifter.cxc (Host HLA Decompiler Filter)\n");
+        print("// =============================================================================\n");
+        print("module LiftedApp;\n\n");
+        print("export step run {\n");
+
+        lift_pc  = $0400;
+        lift_end = load_addr;
+        lift_range();
+
+        print("}\n");
+    }
+
+    return 0;
+}

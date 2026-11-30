@@ -1,0 +1,10 @@
+module TestLibApp
+
+@library "math"
+
+w:res = 0;
+
+export step run {
+    res = square(5);
+    return res;
+}

@@ -1,0 +1,24 @@
+// 07_local_import.cxc — Local Module Import and Scoped Resolution
+module LocalImportApp
+
+import "./06_local_helpers.cxc"
+
+packet AppState {
+    w:val1,
+    w:val2,
+    w:min_v,
+    w:max_v,
+    w:output
+}
+
+export step run {
+    val1  = 40
+    val2  = 70
+    min_v = 10
+    max_v = 100
+
+    // Scoped call to exported function in imported LocalHelpers module
+    LocalHelpers::add_clamped()
+
+    return output
+}

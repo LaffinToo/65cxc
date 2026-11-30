@@ -1,0 +1,35 @@
+// 06_local_helpers.cxc — Reusable Module with Public and Private Functions
+module LocalHelpers
+
+packet HelperState {
+    w:x,
+    w:y,
+    w:min,
+    w:max,
+    w:res
+}
+
+// Private helper to clamp a value
+func clamp_value {
+    if (res < min) {
+        res = min
+    }
+    if (res > max) {
+        res = max
+    }
+    return res
+}
+
+// Publicly exported function
+export step add_clamped {
+    res = x + y
+    clamp_value()
+    return res
+}
+
+// Publicly exported function
+export step multiply_clamped {
+    res = x * y
+    clamp_value()
+    return res
+}

@@ -1,0 +1,48 @@
+// 13_operators_and_mmio.cxc -- Direct Memory Access (*b:, *w:), Compound Operators & ZP Leasing
+#pragma zp_profile apple2_dos33
+
+module OperatorsAndMMIO
+
+packet State {
+    w:val,
+    w:status,
+    w:mask,
+    w:counter,
+    w:src_ptr,
+    w:dst_ptr,
+    w:word_v
+}
+
+export step main {
+    // 1. Direct Byte MMIO store & load (*b:)
+    *b:0xC700 = 0x41;
+    *b:0xC700 += 1;
+    (*b:0xC700)++;
+    val = *b:0xC700;       // 0x41 + 1 + 1 = 0x43 (67)
+
+    // 2. Compound assignment operators (+=, -=, |=, &=, ^=, <<=, >>=)
+    status = 0x05;
+    status |= 0x80;        // 0x85
+    status ^= 0x01;        // 0x84
+    mask = 0xFF;
+    mask &= 0x0F;          // 0x0F
+    mask <<= 2;            // 0x3C (60)
+    mask >>= 1;            // 0x1E (30)
+
+    // 3. Prefix and Postfix Increment / Decrement (++, --)
+    counter = 10;
+    counter++;             // 11
+    ++counter;             // 12
+    counter--;             // 11
+    counter += 4;          // 15
+    counter -= 2;          // 13
+
+    // 4. Indirect Word Transfer (*w:dst_ptr = *w:src_ptr)
+    src_ptr = 0x3000;
+    dst_ptr = 0x3010;
+    *w:src_ptr = 0xCAFE;
+    *w:dst_ptr = *w:src_ptr;
+    word_v = *w:0x3010;    // 0xCAFE (51966)
+
+    return val;
+}

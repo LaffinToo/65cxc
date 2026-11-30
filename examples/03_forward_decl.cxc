@@ -1,0 +1,36 @@
+// 03_forward_decl.cxc — Forward Declarations in Single-Pass CxC
+module ForwardDeclDemo
+
+packet State {
+    w:num,
+    w:depth
+}
+
+// Forward declarations allows calling functions before definition
+step ping;
+step pong;
+
+export step start {
+    num = 10
+    depth = 0
+    ping()
+    return depth
+}
+
+// Implementation of ping
+step ping {
+    if (num > 0) {
+        num = num - 1
+        depth = depth + 1
+        pong()
+    }
+}
+
+// Implementation of pong
+step pong {
+    if (num > 0) {
+        num = num - 1
+        depth = depth + 1
+        ping()
+    }
+}

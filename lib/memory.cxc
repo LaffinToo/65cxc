@@ -1,0 +1,51 @@
+module Memory;
+
+export func memcpy(dst, src, len) {
+    w:i = 0;
+    while (i < len) {
+        *b:(dst + i) = *b:(src + i);
+        i++;
+    }
+    return dst;
+}
+
+export func memset(dst, val, len) {
+    w:i = 0;
+    while (i < len) {
+        *b:(dst + i) = val;
+        i++;
+    }
+    return dst;
+}
+
+export func memcmp(s1, s2, len) {
+    w:i = 0;
+    while (i < len) {
+        b:b1 = *b:(s1 + i);
+        b:b2 = *b:(s2 + i);
+        if (b1 != b2) {
+            return b1 - b2;
+        }
+        i++;
+    }
+    return 0;
+}
+
+export func memmove(dst, src, len) {
+    if (dst < src) {
+        w:i = 0;
+        while (i < len) {
+            *b:(dst + i) = *b:(src + i);
+            i++;
+        }
+    } else {
+        if (dst > src) {
+            w:i = len;
+            while (i > 0) {
+                i--;
+                *b:(dst + i) = *b:(src + i);
+            }
+        }
+    }
+    return dst;
+}

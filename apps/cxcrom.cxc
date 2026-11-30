@@ -1,0 +1,152 @@
+// =============================================================================
+// cxcrom.cxc -- 12KB System ROM & Shell/Monitor for W65C02S Headless Machine
+// Specification: v2.11.1 | Machine Profile: "cxcm" | Range: $D000..$FFFF
+// Features:
+//   $D000..$FEFF: Headless shell/monitor, hex inspection, 7B ZP MMIO drivers
+//   $FFFA..$FFFF: Standard 6502 Hardware Vectors (NMI, Reset, IRQ/BRK)
+// =============================================================================
+module CxCRom;
+
+@cpu "65c02";
+@org $D000;
+@machine "cxcm";
+
+// Zero-Page MMIO Control Block Coordinates ($0010..$0016)
+w:IO_DIR    = $0010; // 0 = READ (Rx -> RAM), 1 = WRITE (RAM -> Tx)
+w:IO_SRC    = $0011; // 16-bit little-endian source address in user RAM
+w:IO_LEN    = $0013; // 16-bit little-endian transfer length
+w:IO_CMD    = $0015; // 1=PEEK, 2=CONSUME, 3=STAGE, 4=COMMIT, 5=HALT
+w:IO_STATUS = $0016; // 0=OK, 1=BUSY, 2=INVALID_LEN, etc.
+
+// ROM Scratch Buffer in User RAM ($0200..$027F)
+w:ROM_IO_BUF = $0200;
+
+packet RomState {
+    w:cur_addr,
+    w:end_addr,
+    w:scan_ptr,
+    b:line_len,
+    b:cur_char,
+    b:mode_deposit,
+    b:hex_byte,
+    b:hex_digits,
+    w:hex_word,
+    b:mon_exit
+}
+
+// Forward declarations
+step rom_putc;
+step rom_puts;
+step rom_crout;
+step rom_prhex_b;
+step rom_prhex_w;
+step rom_dump_byte;
+step mon_prompt;
+step mon_parse_line;
+export step rom_entry;
+
+// -----------------------------------------------------------------------------
+// Low-Level I/O Routines via 7-Byte ZP MMIO Block ($0010..$0016)
+// -----------------------------------------------------------------------------
+step rom_putc {
+    *b:ROM_IO_BUF = cur_char;
+    *b:IO_DIR = 1;            // DIR_WRITE
+    *b:IO_SRC = $00;          // Low byte of $0200
+    *b:(IO_SRC + 1) = $02;     // High byte of $0200
+    *b:IO_LEN = 1;            // Length = 1 byte
+    *b:(IO_LEN + 1) = 0;
+    *b:IO_CMD = 4;            // CMD_COMMIT -> DMA transfer & flush
+}
+
+step rom_crout {
+    cur_char = 13; rom_putc();
+    cur_char = 10; rom_putc();
+}
+
+step rom_puts {
+    while (*b:scan_ptr != 0) {
+        cur_char = *b:scan_ptr;
+        rom_putc();
+        scan_ptr++;
+    }
+}
+
+step rom_prhex_b {
+    b:val = hex_byte;
+    b:hi = (val >> 4) & $0F;
+    b:lo = val & $0F;
+
+    if (hi < 10) { cur_char = hi + 48; } else { cur_char = hi + 55; }
+    rom_putc();
+
+    if (lo < 10) { cur_char = lo + 48; } else { cur_char = lo + 55; }
+    rom_putc();
+}
+
+step rom_prhex_w {
+    w:wval = hex_word;
+    hex_byte = (wval >> 8) & 255;
+    rom_prhex_b();
+    hex_byte = wval & 255;
+    rom_prhex_b();
+}
+
+step rom_dump_byte {
+    hex_byte = *b:cur_addr;
+    rom_prhex_b();
+    cur_char = 32; rom_putc(); // space
+    cur_addr++;
+}
+
+// -----------------------------------------------------------------------------
+// Interactive CxCMon Monitor Loop
+// Commands:
+//   $XXXX          : Examine byte at $XXXX
+//   $XXXX.$YYYY    : Dump range $XXXX..$YYYY
+//   $XXXX: $YY $ZZ : Deposit bytes into memory starting at $XXXX
+//   $XXXX R        : Execute subroutine at $XXXX (JSR/JMP)
+//   Q              : Exit / Halt Virtual Machine
+// -----------------------------------------------------------------------------
+step mon_prompt {
+    cur_char = 92; rom_putc(); // '\'
+    cur_char = 32; rom_putc(); // ' '
+}
+
+step mon_parse_line {
+    cur_char = 62; rom_putc(); // '>'
+    cur_char = 32; rom_putc();
+}
+
+export step rom_entry {
+    rom_crout();
+    // "=== CxCMon v2.11.0 (14K System ROM) ==="
+    cur_char = 61; rom_putc(); cur_char = 61; rom_putc(); cur_char = 61; rom_putc();
+    cur_char = 32; rom_putc();
+    cur_char = 67; rom_putc(); cur_char = 120; rom_putc(); cur_char = 67; rom_putc();
+    cur_char = 77; rom_putc(); cur_char = 111; rom_putc(); cur_char = 110; rom_putc();
+    cur_char = 32; rom_putc();
+    cur_char = 118; rom_putc(); cur_char = 50; rom_putc(); cur_char = 46; rom_putc();
+    cur_char = 49; rom_putc(); cur_char = 49; rom_putc(); cur_char = 46; rom_putc(); cur_char = 48; rom_putc();
+    rom_crout();
+
+    // Default self-inspection: dump reset vectors $FFFA..$FFFF
+    cur_addr = $FFFA;
+    end_addr = $FFFF;
+
+    hex_word = cur_addr;
+    rom_prhex_w();
+    cur_char = 58; rom_putc(); // ':'
+    cur_char = 32; rom_putc();
+
+    while (cur_addr != ((end_addr + 1) & 65535)) {
+        rom_dump_byte();
+    }
+    rom_crout();
+
+    // Signal hypervisor clean boot complete
+    cur_char = 79; rom_putc(); // 'O'
+    cur_char = 75; rom_putc(); // 'K'
+    rom_crout();
+
+    return 0;
+}

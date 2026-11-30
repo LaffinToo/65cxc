@@ -1,0 +1,21 @@
+# ==============================================================================
+# Lineage Metadata Manifest for cx_gen
+# ==============================================================================
+
+[Project]
+name = cx_gen
+version = 1.0.0
+description = cx_gen Application for Codex Ecosystem
+author = Luis Espinoza
+contributors = 
+inspired_by = 
+derived_from = 
+upstream = 
+repository = https://github.com/LaffinToo/cx_gen
+download = https://github.com/LaffinToo/cx_gen/releases
+contact = 
+support = https://github.com/LaffinToo/cx_gen/issues
+license = MIT
+author_hash = 265dd51f512885c788881f91448dbf3a9520b9315999a8d239eb8a57b2a55d15
+project_hash = a1b3a213dc14c649936bb4e31a4322778c6205f560bb398ae15c9431ad1870c9
+lineage_hash = 5ed0173efed7b92cdb466dee54814b384f8a71f296aec35a6cce3768546976e6

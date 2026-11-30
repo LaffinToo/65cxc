@@ -1,0 +1,29 @@
+// 02_functions.cxc — Functions and Step Execution in CxC
+module FunctionsDemo
+
+packet FuncState {
+    w:input_val,
+    w:output_val,
+    w:acc
+}
+
+// Function that doubles the input
+func double_val {
+    acc = input_val * 2
+    return acc
+}
+
+// Function that adds ten
+func add_ten {
+    acc = acc + 10
+    return acc
+}
+
+// Main exported step
+export step compute {
+    input_val = 15
+    double_val()
+    add_ten()
+    output_val = acc
+    return output_val
+}

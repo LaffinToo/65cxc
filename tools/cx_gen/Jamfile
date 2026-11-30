@@ -1,0 +1,11 @@
+﻿# ==============================================================================
+# cx_gen Hash Generator App Jamfile
+# ==============================================================================
+
+SubDir TOP .. cx_gen ;
+
+SEARCH_SOURCE += $(SUBDIR)/src $(SUBDIR)/tests ;
+HDRS += $(SUBDIR)/include ;
+
+Main cx_gen : main.c cx_gen.c ;
+Main test_cx_gen : test_cx_gen.c cx_gen.c ;

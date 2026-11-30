@@ -1,0 +1,22 @@
+// 08_system_import.cxc — System Module Import and Console I/O
+module SystemImportApp
+
+import "sys/conio.cxc"
+
+packet ConsoleState {
+    w:cursor_x,
+    w:cursor_y,
+    w:status
+}
+
+export step run {
+    // Invoke standard console operations via scoped resolution
+    conio::clrscr()
+
+    cursor_x = 10
+    cursor_y = 5
+    conio::gotoxy()
+
+    status = 1
+    return status
+}

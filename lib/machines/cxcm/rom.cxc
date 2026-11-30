@@ -1,0 +1,40 @@
+module CxcmRom;
+
+// =============================================================================
+// lib/machines/cxcm/rom.cxc -- W65C02S Headless Machine I/O & ROM Library
+// Specification: v2.11.1 | Machine Profile: "cxcm"
+// 7-Byte Zero Page MMIO Control Block ($0010..$0016)
+// =============================================================================
+
+export func putc(ch) {
+    *b:$0200 = ch;
+    *b:$0010 = 1;        // DIR_WRITE
+    *b:$0011 = $00;      // SRC = $0200
+    *b:$0012 = $02;
+    *b:$0013 = 1;        // LEN = 1
+    *b:$0014 = 0;
+    *b:$0015 = 4;        // CMD_COMMIT -> DMA transfer & console flush
+}
+
+export func getc() {
+    *b:$0010 = 0;        // DIR_READ
+    *b:$0011 = $00;      // SRC = $0200
+    *b:$0012 = $02;
+    *b:$0013 = 1;        // LEN = 1
+    *b:$0014 = 0;
+    *b:$0015 = 2;        // CMD_CONSUME
+    b:status = *b:$0016;
+    if (status != 0) {
+        return 0;
+    }
+    return *b:$0200;
+}
+
+export func puts(str) {
+    w:i = 0;
+    while (*b:(str + i) != 0) {
+        putc(*b:(str + i));
+        i++;
+    }
+}
+

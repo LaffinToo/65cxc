@@ -1,0 +1,10 @@
+// targets/6502/sys/rom.cxc — MOS 6502 / Apple II System ROM Hardware Module
+module Rom
+
+// Direct ROM Vector Addresses for MOS 6502 / Apple II
+extern step cout:   0xFDED; // Output character in _A
+extern step rdkey:  0xFD0C; // Read key into _A
+extern step prbyte: 0xFDDA; // Print byte in _A as hex
+extern step bell:   0xFF3A; // Output ASCII bell
+extern step home:   0xFC58; // Clear screen and home cursor
+extern step crout:  0xFD8E; // Output carriage return / newline

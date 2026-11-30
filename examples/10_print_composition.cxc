@@ -1,0 +1,26 @@
+// 10_print_composition.cxc — Language-Level Print Composition over System & ROM Services
+module PrintCompositionDemo
+
+import "sys/conio.cxc"
+import "sys/rom.cxc"
+
+packet PrintState {
+    w:count,
+    w:val
+}
+
+export step run {
+    // Language-level string print statement composing system conio puts (0x0016)
+    print("========================================")
+    print("   CxC Language Composition Demo        ")
+    print("========================================")
+
+    // Language-level integer print composing console output
+    for (count = 1; count <= 5; count = count + 1) {
+        val = count * 10
+        print(val)
+    }
+
+    print("Execution completed successfully!")
+    return count
+}

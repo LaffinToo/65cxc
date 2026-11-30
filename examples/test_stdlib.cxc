@@ -1,0 +1,49 @@
+module StdlibTest;
+
+import "../lib/math.cxc";
+import "../lib/memory.cxc";
+import "../lib/strings.cxc";
+
+packet TestState {
+    w:abs_res,
+    w:min_res,
+    w:max_res,
+    w:clamp_res,
+    w:sign_res,
+    w:pow_res,
+    w:sqrt_res,
+    w:square_res,
+    w:cube_res,
+    w:strlen_res,
+    w:strcmp_res,
+    w:memcmp_res
+}
+
+export step run {
+    // 1. Math tests
+    abs_res    = Math::abs(0 - 42);
+    min_res    = Math::min(10, 25);
+    max_res    = Math::max(10, 25);
+    clamp_res  = Math::clamp(150, 0, 100);
+    sign_res   = Math::sign(0 - 5);
+    pow_res    = Math::pow(2, 8);
+    sqrt_res   = Math::sqrt(144);
+    square_res = Math::square(9);
+    cube_res   = Math::cube(4);
+
+    // 2. Memory tests (using buffer at $0600)
+    w:buf_a = 0x0600;
+    w:buf_b = 0x0620;
+    Memory::memset(buf_a, 65, 10);
+    Memory::memcpy(buf_b, buf_a, 10);
+    memcmp_res = Memory::memcmp(buf_a, buf_b, 10);
+
+    // 3. String tests
+    w:str_hello = 0x0640;
+    *b:(str_hello + 0) = 72;  // 'H'
+    *b:(str_hello + 1) = 105; // 'i'
+    *b:(str_hello + 2) = 0;   // '\0'
+    strlen_res = Strings::strlen(str_hello);
+
+    return 0;
+}

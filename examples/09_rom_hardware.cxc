@@ -1,0 +1,29 @@
+// 09_rom_hardware.cxc — Direct Hardware / ROM Module Declarations
+module RomHardwareDemo
+
+import "sys/rom.cxc"
+
+// Explicit direct ROM vector declaration
+extern step cout: 0xFDED;
+extern step bell: 0xFF3A;
+
+packet RomState {
+    w:char_out,
+    w:status
+}
+
+export step run {
+    // 1. Direct hardware ROM address call
+    char_out = 65 // 'A'
+    cout()
+
+    char_out = 66 // 'B'
+    cout()
+
+    // 2. Scoped call via Rom module
+    char_out = 67 // 'C'
+    Rom::cout()
+
+    status = 1
+    return status
+}

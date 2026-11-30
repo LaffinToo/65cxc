@@ -1,0 +1,30 @@
+module AppleRom;
+
+// Verified Apple II Monitor ROM Entry Points
+extern step cout:   0xFDED; // Character output from _A (high bit set)
+extern step rdkey:  0xFD0C; // Read key from keyboard into _A
+extern step prbyte: 0xFDDA; // Print byte in _A as two hexadecimal digits
+extern step prhex:  0xFDE3; // Print low nibble of _A as single hex digit
+extern step bell:   0xFF3A; // Sound 1 kHz audio bell
+extern step home:   0xFC58; // Clear text window and move cursor to (0, 0)
+extern step crout:  0xFD8E; // Output carriage return and line feed
+extern step cleol:  0xFC9C; // Clear from cursor to end of line
+extern step cleos:  0xFC42; // Clear from cursor to bottom of text window
+
+export func putc(ch) {
+    _A = ch | 0x80;
+    cout();
+}
+
+export func getc() {
+    rdkey();
+    return _A & 0x7F;
+}
+
+export func puts(str) {
+    w:i = 0;
+    while (*b:(str + i) != 0) {
+        putc(*b:(str + i));
+        i++;
+    }
+}

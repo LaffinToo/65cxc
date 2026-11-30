@@ -1,0 +1,40 @@
+// 05_control_structures.cxc — Extended Control Structures in CxC
+module ControlFlowDemo
+
+packet LoopState {
+    w:sum,
+    w:i,
+    w:limit,
+    w:count
+}
+
+export step run_loops {
+    sum = 0
+
+    // 1. While Loop
+    i = 0
+    while (i < 5) {
+        sum = sum + i
+        i = i + 1
+    }
+
+    // 2. Do-While Loop
+    limit = 3
+    do {
+        sum = sum + 10
+        limit = limit - 1
+    } while (limit > 0);
+
+    // 3. For Loop
+    for (i = 0; i < 4; i = i + 1) {
+        sum = sum + 2
+    }
+
+    // 4. Repeat Loop
+    count = 5
+    repeat (count) {
+        sum = sum + 1
+    }
+
+    return sum
+}

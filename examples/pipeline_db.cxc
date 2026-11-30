@@ -1,0 +1,55 @@
+// pipeline_db.cxc — Multi-Stage Sensor Processing & Database Pipeline in CxC
+module SensorPipeline
+
+packet SensorState {
+    w:temp_raw,
+    w:press_raw,
+    w:temp_celsius,
+    w:press_hpa,
+    w:db_handle,
+    w:status
+}
+
+// External System Coordinates
+extern step sensor_read:   0x0200; // Simulated ADC reader (populates _A, _X)
+extern step db_persist:    0x0202; // SQLite3 persistence step (reads _Y, arg3, arg4)
+
+// Stage 1: Calibration Step
+step calibrate_readings {
+    // Temperature: (raw * 25) / 256
+    temp_celsius = (temp_raw * 25) / 256
+
+    // Pressure: raw + 950
+    press_hpa = press_raw + 950
+}
+
+// Stage 2: Quality Control Filter
+step validate_data {
+    status = 1 // 1 = Valid, 0 = Out of bounds
+
+    if (temp_celsius > 85) {
+        status = 0
+    }
+    if (press_hpa < 900) {
+        status = 0
+    }
+}
+
+// Stage 3: Top-Level Pipeline Orchestration
+export step process_pipeline_tick {
+    // 1. Read hardware ADC sensors
+    sensor_read()
+
+    // 2. Calibrate sensor data
+    calibrate_readings()
+
+    // 3. Quality control validation
+    validate_data()
+
+    // 4. If valid, persist to SQLite3 database
+    if (status == 1) {
+        db_persist()
+    }
+
+    return status
+}

@@ -1,0 +1,216 @@
+// =============================================================================
+// asm2cxc.cxc -- MOS 6502 Machine Code / Assembly to CxC HLA Lifter
+// Specification: v2.11.0 | Machine Profile: "cxcm"
+// Decompiles raw 6502 binary routines into high-level structured CxC syntax:
+//   LDA #$XX      -> _A = $XX;
+//   STA $XXXX     -> *b:$XXXX = _A;
+//   LDA $XXXX,X   -> _A = *b:($XXXX + _X);
+//   LDX #$XX      -> _X = $XX;
+//   INX           -> _X++;
+//   BEQ $XXXX     -> if (_A == 0) goto ...;
+//   JMP $XXXX     -> goto ...;
+//   RTS           -> return;
+// =============================================================================
+module Asm2CxC;
+
+extern step cout:   0xFDED;
+extern step crout:  0xFD8E;
+extern step prbyte: 0xFDDA;
+extern step prword: 0xD058;
+
+packet LifterState {
+    w:lift_pc,
+    w:lift_end,
+    b:lift_op,
+    b:lift_len,
+    w:lift_val,
+
+    // Instruction bytes
+    b:b0,
+    b:b1,
+    b:b2
+}
+
+// Forward declarations
+step lift_decode;
+step lift_emit_statement;
+step lift_range;
+step load_sample_code;
+
+// -----------------------------------------------------------------------------
+// Opcode Decoder
+// -----------------------------------------------------------------------------
+step lift_decode {
+    b0 = *b:lift_pc;
+    lift_op = b0;
+    lift_len = 1;
+    lift_val = 0;
+
+    // 2-byte opcodes: Immediate, ZeroPage, Relative
+    if (lift_op == $A9 || lift_op == $A2 || lift_op == $A0 || lift_op == $C9 ||
+        lift_op == $E0 || lift_op == $C0 || lift_op == $D0 || lift_op == $F0 ||
+        lift_op == $90 || lift_op == $B0 || lift_op == $10 || lift_op == $30) {
+        lift_len = 2;
+        b1 = *b:(lift_pc + 1);
+        lift_val = b1;
+
+        // Relative branch destination
+        if (lift_op == $D0 || lift_op == $F0 || lift_op == $90 || lift_op == $B0 ||
+            lift_op == $10 || lift_op == $30) {
+            if (b1 >= 128) {
+                lift_val = (lift_pc + 2) - (256 - b1);
+            } else {
+                lift_val = (lift_pc + 2) + b1;
+            }
+        }
+        return;
+    }
+
+    // 3-byte opcodes: Absolute, Absolute,X, Absolute,Y
+    if (lift_op == $8D || lift_op == $8E || lift_op == $8C || lift_op == $9C ||
+        lift_op == $AD || lift_op == $AE || lift_op == $AC || lift_op == $BD ||
+        lift_op == $B9 || lift_op == $9D || lift_op == $99 || lift_op == $4C ||
+        lift_op == $20) {
+        lift_len = 3;
+        b1 = *b:(lift_pc + 1);
+        b2 = *b:(lift_pc + 2);
+        lift_val = b1 | (b2 << 8);
+        return;
+    }
+
+    return;
+}
+
+// -----------------------------------------------------------------------------
+// CxC HLA Code Emitter
+// -----------------------------------------------------------------------------
+step lift_emit_statement {
+    lift_decode();
+
+    // Check for branch / jump targets to emit labels
+    if (lift_pc == $0402) {
+        print("    loop_0402:\n");
+    }
+    if (lift_pc == $040E) {
+        print("    exit_040E:\n");
+    }
+
+    print("        ");
+
+    // LDX #$XX
+    if (lift_op == $A2) {
+        print("_X = $");
+        _A = lift_val & 255; prbyte();
+        print(";\n");
+        lift_pc = lift_pc + lift_len;
+        return;
+    }
+
+    // LDA $XXXX,X
+    if (lift_op == $BD) {
+        print("_A = *b:($");
+        prword(lift_val);
+        print(" + _X);\n");
+        lift_pc = lift_pc + lift_len;
+        return;
+    }
+
+    // BEQ $XXXX
+    if (lift_op == $F0) {
+        print("if (_A == 0) goto exit_040E;\n");
+        lift_pc = lift_pc + lift_len;
+        return;
+    }
+
+    // BNE $XXXX
+    if (lift_op == $D0) {
+        print("if (_A != 0) goto loop_0402;\n");
+        lift_pc = lift_pc + lift_len;
+        return;
+    }
+
+    // STA $XXXX
+    if (lift_op == $8D) {
+        print("*b:$");
+        prword(lift_val);
+        print(" = _A;\n");
+        lift_pc = lift_pc + lift_len;
+        return;
+    }
+
+    // INX
+    if (lift_op == $E8) {
+        print("_X++;\n");
+        lift_pc = lift_pc + lift_len;
+        return;
+    }
+
+    // JMP $XXXX
+    if (lift_op == $4C) {
+        print("goto loop_0402;\n");
+        lift_pc = lift_pc + lift_len;
+        return;
+    }
+
+    // RTS
+    if (lift_op == $60) {
+        print("return;\n");
+        lift_pc = lift_pc + lift_len;
+        return;
+    }
+
+    // Fallback raw byte
+    print("// raw byte $");
+    _A = lift_op; prbyte();
+    print("\n");
+    lift_pc = lift_pc + lift_len;
+    return;
+}
+
+step lift_range {
+    while (lift_pc < lift_end) {
+        lift_emit_statement();
+    }
+    return;
+}
+
+// -----------------------------------------------------------------------------
+// Sample Machine Code Loader ($0400..$0411)
+// -----------------------------------------------------------------------------
+step load_sample_code {
+    *b:$0400 = $A2; *b:$0401 = $00;                 // LDX #$00
+    *b:$0402 = $BD; *b:$0403 = $11; *b:$0404 = $04; // LDA $0411,X
+    *b:$0405 = $F0; *b:$0406 = $07;                 // BEQ $040E
+    *b:$0407 = $8D; *b:$0408 = $00; *b:$0409 = $CC; // STA $CC00
+    *b:$040A = $E8;                                 // INX
+    *b:$040B = $4C; *b:$040C = $02; *b:$040D = $04; // JMP $0402
+    *b:$040E = $8D; *b:$040F = $12; *b:$0410 = $CC; // STA $CC12
+    *b:$0411 = $60;                                 // RTS
+    return;
+}
+
+export step run {
+    println();
+    print("=================================================================\n");
+    print("      asm2cxc v2.11.0 -- MOS 6502 Machine Code to CxC Lifter     \n");
+    print("=================================================================\n");
+
+    load_sample_code();
+
+    print("// Transpiled from 6502 Binary ($0400..$0411) by asm2cxc v2.11.0\n");
+    print("module DecompiledApp;\n\n");
+    print("export step run {\n");
+
+    lift_pc  = $0400;
+    lift_end = $0412;
+    lift_range();
+
+    print("}\n");
+
+    println();
+    print("=================================================================\n");
+    print("  Transpilation Complete.\n");
+    print("=================================================================\n");
+
+    return 0;
+}

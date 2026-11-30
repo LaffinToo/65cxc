@@ -1,0 +1,28 @@
+// 04_visibility.cxc — Public (Exported) vs Private (Internal) Functions
+module VisibilityDemo
+
+packet DataPacket {
+    w:raw_reading,
+    w:calibrated,
+    w:checksum
+}
+
+// Private internal helper function (accessible only within this module)
+func apply_calibration {
+    calibrated = (raw_reading * 9) / 5 + 32
+    return calibrated
+}
+
+// Private internal checksum calculator
+func compute_checksum {
+    checksum = (raw_reading ^ calibrated) & 0xFF
+    return checksum
+}
+
+// Publicly exported step function (exported public function)
+export step process_packet {
+    raw_reading = 25
+    apply_calibration()
+    compute_checksum()
+    return calibrated
+}

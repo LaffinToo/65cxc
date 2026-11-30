@@ -1,0 +1,772 @@
+// =============================================================================
+// cxco.cxc -- Self-Hosted Native Optimizing 65C02 CxC Compiler (CXCO)
+// Multi-Pass Native Optimizing Compiler with In-Place Peephole Pass.
+// Compiler only: In-memory pointers (srccode, emitcode), no file I/O, no imports.
+// Modern uniform prefix syntax (b:var, w:var, *b:addr, *w:addr).
+// Direct memory access (*b:addr, *w:addr).
+// High efficiency: zero-overhead emitter, MRU symbol cache, fast scanner.
+// =============================================================================
+module CxCO_Self;
+
+packet CompilerState {
+    // Symbol tables (32 symbols max: 16-bit hash, 16-bit RAM addr, 8-bit size)
+    w:sym_hashes[32],
+    w:sym_addrs[32],
+    b:sym_sizes[32]
+}
+
+// Forward declarations
+step next_char;
+step skip_ws;
+step next_token;
+step emit_b;
+step emit_w;
+step patch_trampoline;
+step find_or_add_sym;
+step parse_expr;
+step parse_stmt;
+step pass2_peephole;
+export step compile;
+export step compile_cxco;
+
+// In-memory compiler source and target locations
+w:srccode   = $4000;
+w:emitcode  = $0800;
+w:src_addr  = $4000;
+w:emit_addr = $0800;
+
+export step set_source {
+    srccode  = _AX;
+    src_addr = _AX;
+    return srccode;
+}
+
+export step set_target {
+    emitcode  = _AX;
+    emit_addr = _AX;
+    return emitcode;
+}
+
+// Compiler state variables (allocated in resident memory)
+*w:out_org;
+*b:jmp_patched;
+*w:src_ptr;
+*w:out_ptr;
+*w:code_start;
+*w:code_len;
+*b:sym_count;
+*w:next_var_addr;
+*b:cur_ch;
+*b:first_ch;
+*b:tk;
+*w:tok_val;
+*w:tok_hash;
+*b:idx;
+*b:emit_val;
+*w:emit_word;
+*w:cur_addr;
+*b:cur_size;
+*b:decl_size;
+*b:lhs_reg;
+*w:target_addr;
+*b:target_sz;
+*w:loop_start;
+*w:exit_patch;
+*b:cond_op;
+*w:opt_count;
+*w:bytes_saved;
+*w:scan_ptr;
+*b:op0;
+*b:op1;
+*b:op2;
+*b:op3;
+*b:op4;
+*w:last_sym_hash;
+*w:last_sym_addr;
+*b:last_sym_size;
+
+// -----------------------------------------------------------------------------
+// Lexer / Scanner State & Implementation (Optimized for 6502)
+// -----------------------------------------------------------------------------
+step next_char {
+    if (src_ptr == 0) {
+        cur_ch = 0;
+        return;
+    }
+    cur_ch = *b:src_ptr;
+    if (cur_ch != 0) {
+        src_ptr++;
+    }
+}
+
+step skip_ws {
+    // Fast whitespace scan: ASCII <= 32 covers Space(32), Tab(9), LF(10), CR(13)
+    while (cur_ch <= 32 && cur_ch != 0) {
+        next_char();
+    }
+}
+
+step next_token {
+    skip_ws();
+
+    // Skip '//' line comments
+    while (cur_ch == 47) {
+        next_char();
+        if (cur_ch == 47) {
+            while (cur_ch != 10 && cur_ch != 13 && cur_ch != 0) {
+                next_char();
+            }
+            skip_ws();
+        } else {
+            tk = 23; // '/'
+            return;
+        }
+    }
+
+    if (cur_ch == 0) {
+        tk = 0;
+        return;
+    }
+
+    // Numbers: '0'..'9' (with 0x and $ hex support)
+    if ((cur_ch >= 48 && cur_ch <= 57) || cur_ch == 36) {
+        tok_val = 0;
+        if (cur_ch == 36) { // '$' prefix hex
+            next_char();
+            while ((cur_ch >= 48 && cur_ch <= 57) || (cur_ch >= 65 && cur_ch <= 70) || (cur_ch >= 97 && cur_ch <= 102)) {
+                if (cur_ch >= 97) {
+                    tok_val = (tok_val << 4) + (cur_ch - 87);
+                } else {
+                    if (cur_ch >= 65) {
+                        tok_val = (tok_val << 4) + (cur_ch - 55);
+                    } else {
+                        tok_val = (tok_val << 4) + (cur_ch - 48);
+                    }
+                }
+                next_char();
+            }
+            tk = 1;
+            return;
+        }
+        if (cur_ch == 48) {
+            next_char();
+            if (cur_ch == 120 || cur_ch == 88) { // '0x' prefix hex
+                next_char();
+                while ((cur_ch >= 48 && cur_ch <= 57) || (cur_ch >= 65 && cur_ch <= 70) || (cur_ch >= 97 && cur_ch <= 102)) {
+                    if (cur_ch >= 97) {
+                        tok_val = (tok_val << 4) + (cur_ch - 87);
+                    } else {
+                        if (cur_ch >= 65) {
+                            tok_val = (tok_val << 4) + (cur_ch - 55);
+                        } else {
+                            tok_val = (tok_val << 4) + (cur_ch - 48);
+                        }
+                    }
+                    next_char();
+                }
+                tk = 1;
+                return;
+            }
+        }
+        while (cur_ch >= 48 && cur_ch <= 57) {
+            tok_val = (tok_val << 3) + (tok_val << 1) + (cur_ch - 48);
+            next_char();
+        }
+        tk = 1; // TOK_NUM
+        return;
+    }
+
+    // String / char literal: "..."
+    if (cur_ch == 34) {
+        next_char();
+        tok_val = cur_ch;
+        while (cur_ch != 34 && cur_ch != 0) {
+            next_char();
+        }
+        if (cur_ch == 34) {
+            next_char();
+        }
+        tk = 1; // Treat 1-char string literal as immediate byte
+        return;
+    }
+
+    // Identifiers, CPU registers (_A, _X, _Y), and Keywords
+    if ((cur_ch >= 97 && cur_ch <= 122) || (cur_ch >= 65 && cur_ch <= 90) || cur_ch == 95) {
+        if (cur_ch == 95) {
+            next_char();
+            if (cur_ch == 65) { next_char(); tk = 60; return; } // _A
+            if (cur_ch == 88) { next_char(); tk = 61; return; } // _X
+            if (cur_ch == 89) { next_char(); tk = 62; return; } // _Y
+        }
+        first_ch = cur_ch;
+        tok_hash = 0;
+        while ((cur_ch >= 97 && cur_ch <= 122) || (cur_ch >= 48 && cur_ch <= 57) || (cur_ch >= 65 && cur_ch <= 90) || cur_ch == 95) {
+            tok_hash = ((tok_hash << 5) + tok_hash + cur_ch);
+            next_char();
+        }
+        // Check 'b' (98) and 'w' (119) size prefixes with colon
+        if (tok_hash == 98 && cur_ch == 58)  { next_char(); tk = 51; return; } // b:
+        if (tok_hash == 119 && cur_ch == 58) { next_char(); tk = 52; return; } // w:
+
+        // Direct 1-cycle keyword dispatch via first_ch
+        if (first_ch == 115 && tok_hash == 2684)  { tk = 3; return; } // step -> TOK_FUNC
+        if (first_ch == 102 && tok_hash == 61164) { tk = 3; return; } // func -> TOK_FUNC
+        if (first_ch == 114 && tok_hash == 24416) { tk = 4; return; } // return
+        if (first_ch == 105 && tok_hash == 3567)  { tk = 5; return; } // if
+        if (first_ch == 119 && tok_hash == 14425) { tk = 6; return; } // while
+        if (first_ch == 99  && tok_hash == 12603) { tk = 7; return; } // cout
+        if (first_ch == 98  && tok_hash == 40741) { tk = 8; return; } // break
+        if (first_ch == 101 && tok_hash == 54722) { next_token(); return; } // export -> skip to next token
+        if (first_ch == 116 && tok_hash == 64104) { tk = 9; return; } // table
+
+        tk = 2; // TOK_IDENT
+        return;
+    }
+
+    // Check '++' (30) and '--' (31)
+    if (cur_ch == 43) {
+        next_char();
+        if (cur_ch == 43) { next_char(); tk = 30; return; }
+        tk = 20; // '+'
+        return;
+    }
+    if (cur_ch == 45) {
+        next_char();
+        if (cur_ch == 45) { next_char(); tk = 31; return; }
+        tk = 21; // '-'
+        return;
+    }
+
+    // Check '==' (32) and '!=' (33)
+    if (cur_ch == 61) {
+        next_char();
+        if (cur_ch == 61) { next_char(); tk = 32; return; }
+        tk = 24; // '='
+        return;
+    }
+    if (cur_ch == 33) {
+        next_char();
+        if (cur_ch == 61) { next_char(); tk = 33; return; }
+        tk = 0;
+        return;
+    }
+
+    // Direct single-character punctuation & operators
+    if (cur_ch == 59)  { next_char(); tk = 44; return; } // ';'
+    if (cur_ch == 40)  { next_char(); tk = 40; return; } // '('
+    if (cur_ch == 41)  { next_char(); tk = 41; return; } // ')'
+    if (cur_ch == 123) { next_char(); tk = 42; return; } // '{'
+    if (cur_ch == 125) { next_char(); tk = 43; return; } // '}'
+    if (cur_ch == 44)  { next_char(); tk = 45; return; } // ','
+    if (cur_ch == 58)  { next_char(); tk = 47; return; } // ':'
+    if (cur_ch == 42)  { next_char(); tk = 22; return; } // '*'
+
+    next_char();
+    tk = 0;
+}
+
+// -----------------------------------------------------------------------------
+// Direct 65C02 Machine Code Emitter (Fast, Branchless Byte Loop)
+// -----------------------------------------------------------------------------
+step patch_trampoline {
+    if (jmp_patched == 0) {
+        *b:out_org = $4C; // JMP opcode
+        *b:(out_org + 1) = out_ptr & 255;
+        *b:(out_org + 2) = (out_ptr >> 8) & 255;
+        code_start = out_ptr;
+        jmp_patched = 1;
+    }
+}
+
+step emit_b {
+    *b:out_ptr = emit_val;
+    out_ptr++;
+    code_len++;
+}
+
+step emit_w {
+    *b:out_ptr = emit_word & 255;
+    out_ptr++;
+    *b:out_ptr = (emit_word >> 8) & 255;
+    out_ptr++;
+    code_len = code_len + 2;
+}
+
+step find_or_add_sym {
+    // 1. Check MRU cache first
+    if (tok_hash == last_sym_hash && sym_count != 0) {
+        cur_addr = last_sym_addr;
+        cur_size = last_sym_size;
+        return;
+    }
+
+    // 2. Scan symbol table in reverse (most recently declared/used first)
+    idx = sym_count;
+    while (idx != 0) {
+        idx--;
+        if (sym_hashes[idx] == tok_hash) {
+            cur_addr = sym_addrs[idx];
+            cur_size = sym_sizes[idx];
+            last_sym_hash = tok_hash;
+            last_sym_addr = cur_addr;
+            last_sym_size = cur_size;
+            return;
+        }
+    }
+
+    // 3. Add new symbol to heap
+    sym_hashes[sym_count] = tok_hash;
+    sym_addrs[sym_count]  = next_var_addr;
+    sym_sizes[sym_count]  = decl_size;
+    cur_addr = next_var_addr;
+    cur_size = decl_size;
+    next_var_addr = next_var_addr + decl_size;
+    if (jmp_patched == 0) {
+        out_ptr = next_var_addr;
+    }
+    last_sym_hash = tok_hash;
+    last_sym_addr = cur_addr;
+    last_sym_size = cur_size;
+    sym_count++;
+}
+
+// -----------------------------------------------------------------------------
+// Single-Pass Expression & Statement Lowering
+// -----------------------------------------------------------------------------
+step parse_expr {
+    // Direct PEEK: *b:addr or *w:addr
+    if (tk == 22) { // '*'
+        next_token();
+        if (tk == 51 || tk == 52) { next_token(); } // skip b: or w:
+        if (tk == 1) { // *b:$C000 -> LDA abs
+            emit_val = $AD; emit_b(); // LDA abs
+            emit_word = tok_val; emit_w();
+            next_token();
+        } else {
+            if (tk == 2) { // *b:ptr -> LDA abs
+                decl_size = 2;
+                find_or_add_sym();
+                emit_val = $AD; emit_b(); // LDA abs
+                emit_word = cur_addr; emit_w();
+                next_token();
+            }
+        }
+    } else {
+        if (tk == 1) { // Immediate constant -> LDA #lo
+            emit_val = $A9; emit_b();
+            emit_val = tok_val & 255; emit_b();
+            next_token();
+        } else {
+            if (tk == 60) { next_token(); } // _A already in A
+            if (tk == 61) { emit_val = $8A; emit_b(); next_token(); } // TXA
+            if (tk == 62) { emit_val = $98; emit_b(); next_token(); } // TYA
+            if (tk == 2) { // Variable -> LDA abs
+                decl_size = 2;
+                find_or_add_sym();
+                emit_val = $AD; emit_b();
+                emit_word = cur_addr; emit_w();
+                next_token();
+            }
+        }
+    }
+
+    // Optional binary '+' or '-'
+    if (tk == 20) { // '+'
+        next_token();
+        if (tk == 1) {
+            emit_val = $18; emit_b(); // CLC
+            emit_val = $69; emit_b(); // ADC #imm
+            emit_val = tok_val & 255; emit_b();
+            next_token();
+        }
+    } else {
+        if (tk == 21) { // '-'
+            next_token();
+            if (tk == 1) {
+                emit_val = $38; emit_b(); // SEC
+                emit_val = $E9; emit_b(); // SBC #imm
+                emit_val = tok_val & 255; emit_b();
+                next_token();
+            }
+        }
+    }
+}
+
+step parse_stmt {
+    patch_trampoline();
+
+    // 1. CPU Register Statements (_A, _X, _Y)
+    if (tk >= 60 && tk <= 62) {
+        lhs_reg = tk;
+        next_token();
+        if (tk == 30) { // ++
+            if (lhs_reg == 60) { emit_val = $1A; emit_b(); } // INC A
+            if (lhs_reg == 61) { emit_val = $E8; emit_b(); } // INX
+            if (lhs_reg == 62) { emit_val = $C8; emit_b(); } // INY
+            next_token();
+            if (tk == 44) { next_token(); }
+            return;
+        }
+        if (tk == 31) { // --
+            if (lhs_reg == 60) { emit_val = $3A; emit_b(); } // DEC A
+            if (lhs_reg == 61) { emit_val = $CA; emit_b(); } // DEX
+            if (lhs_reg == 62) { emit_val = $88; emit_b(); } // DEY
+            next_token();
+            if (tk == 44) { next_token(); }
+            return;
+        }
+        if (tk == 24) { // '='
+            next_token();
+            if (tk == 1 && lhs_reg == 61) { // _X = imm -> LDX #imm
+                emit_val = $A2; emit_b();
+                emit_val = tok_val & 255; emit_b();
+                next_token();
+            } else {
+                if (tk == 1 && lhs_reg == 62) { // _Y = imm -> LDY #imm
+                    emit_val = $A0; emit_b();
+                    emit_val = tok_val & 255; emit_b();
+                    next_token();
+                } else {
+                    parse_expr();
+                    if (lhs_reg == 61) { emit_val = $AA; emit_b(); } // TAX
+                    if (lhs_reg == 62) { emit_val = $A8; emit_b(); } // TAY
+                }
+            }
+            if (tk == 44) { next_token(); }
+            return;
+        }
+    }
+
+    // 2. Direct POKE: *b:addr = expr; or *w:addr = expr;
+    if (tk == 22) { // '*'
+        next_token();
+        target_sz = 1;
+        if (tk == 51) { target_sz = 1; next_token(); } // b:
+        if (tk == 52) { target_sz = 2; next_token(); } // w:
+        if (tk == 1) { // Immediate address target: e.g. *b:$C030 = 0;
+            target_addr = tok_val;
+            next_token();
+            if (tk == 24) { // '='
+                next_token();
+                if (tk == 1 && tok_val == 0) { // Peephole: STZ abs ($9C)
+                    emit_val = $9C; emit_b();
+                    emit_word = target_addr; emit_w();
+                    next_token();
+                } else {
+                    parse_expr();
+                    emit_val = $8D; emit_b(); // STA abs
+                    emit_word = target_addr; emit_w();
+                }
+            }
+            if (tk == 44) { next_token(); }
+            return;
+        } else {
+            if (tk == 2) { // Pointer variable target: e.g. *b:ptr = expr;
+                decl_size = target_sz;
+                find_or_add_sym();
+                target_addr = cur_addr;
+                next_token();
+                if (tk == 24) { // '='
+                    next_token();
+                    parse_expr();
+                    emit_val = $8D; emit_b(); // STA abs
+                    emit_word = target_addr; emit_w();
+                }
+                if (tk == 44) { next_token(); }
+                return;
+            }
+        }
+    }
+
+    // 3. Size-prefixed declaration: b:var, w:var
+    decl_size = 2;
+    if (tk == 51) { decl_size = 1; next_token(); } // b:
+    if (tk == 52) { decl_size = 2; next_token(); } // w:
+
+    // 4. cout(...) built-in -> JSR $FDED
+    if (tk == 7) {
+        next_token();
+        if (tk == 40) { next_token(); }
+        if (tk != 41) {
+            parse_expr();
+        }
+        if (tk == 41) { next_token(); }
+        emit_val = $20; emit_b();
+        emit_word = $FDED; emit_w();
+        if (tk == 44) { next_token(); }
+        return;
+    }
+
+    // 5. return -> RTS ($60)
+    if (tk == 4) {
+        next_token();
+        if (tk != 44 && tk != 43) {
+            parse_expr();
+        }
+        emit_val = $60; emit_b();
+        if (tk == 44) { next_token(); }
+        return;
+    }
+
+    // 6. break -> JMP loop exit
+    if (tk == 8) {
+        next_token();
+        emit_val = $4C; emit_b(); // JMP placeholder
+        emit_word = 0; emit_w();
+        if (tk == 44) { next_token(); }
+        return;
+    }
+
+    // 7. Function Call or Variable declaration / assignment / increment
+    if (tk == 2) {
+        find_or_add_sym();
+        target_addr = cur_addr;
+        target_sz   = cur_size;
+        next_token();
+
+        if (tk == 40) { // '(' -> Function call: name(); => JSR target_addr
+            next_token();
+            if (tk == 41) { next_token(); }
+            emit_val = $20; emit_b(); // JSR
+            emit_word = target_addr; emit_w();
+            if (tk == 44) { next_token(); }
+            return;
+        }
+
+        if (tk == 30) { // var++ -> INC abs
+            emit_val = $EE; emit_b();
+            emit_word = target_addr; emit_w();
+            if (target_sz == 2) {
+                emit_val = $D0; emit_b();
+                emit_val = $03; emit_b();
+                emit_val = $EE; emit_b();
+                emit_word = target_addr + 1; emit_w();
+            }
+            next_token();
+            if (tk == 44) { next_token(); }
+            return;
+        }
+        if (tk == 31) { // var-- -> DEC abs
+            emit_val = $CE; emit_b();
+            emit_word = target_addr; emit_w();
+            next_token();
+            if (tk == 44) { next_token(); }
+            return;
+        }
+        if (tk == 24) { // '='
+            next_token();
+            // Peephole: var = 0 -> STZ abs ($9C)
+            if (tk == 1 && tok_val == 0) {
+                emit_val = $9C; emit_b();
+                emit_word = target_addr; emit_w();
+                if (target_sz == 2) {
+                    emit_val = $9C; emit_b();
+                    emit_word = target_addr + 1; emit_w();
+                }
+                next_token();
+            } else {
+                parse_expr();
+                emit_val = $8D; emit_b(); // STA abs
+                emit_word = target_addr; emit_w();
+            }
+            if (tk == 44) { next_token(); }
+            return;
+        }
+        if (tk == 44) { next_token(); return; }
+    }
+
+    // 8. func name(...) { ... } or step name { ... }
+    if (tk == 3) {
+        next_token();
+        if (tk == 2) {
+            decl_size = 2;
+            find_or_add_sym();
+            sym_addrs[idx] = out_ptr; // Record func entry address for callers!
+            next_token();
+        }
+        if (tk == 40) { // '('
+            next_token();
+            while (tk != 41 && tk != 0) { next_token(); }
+            if (tk == 41) { next_token(); }
+        }
+        if (tk == 42) { // '{'
+            next_token();
+            while (tk != 43 && tk != 0) {
+                parse_stmt();
+            }
+            if (tk == 43) { next_token(); }
+            emit_val = $60; emit_b(); // RTS
+        }
+        return;
+    }
+
+    // 9. while (cond) { ... }
+    if (tk == 6) {
+        next_token();
+        loop_start = out_ptr;
+        if (tk == 40) { next_token(); }
+        parse_expr();
+        cond_op = tk;
+        next_token();
+        parse_expr();
+        if (tk == 41) { next_token(); }
+        if (cond_op == 32) { emit_val = $D0; emit_b(); } // == -> BNE exit
+        else { emit_val = $F0; emit_b(); } // != -> BEQ exit
+        exit_patch = out_ptr;
+        emit_val = $00; emit_b(); // offset placeholder
+        if (tk == 42) {
+            next_token();
+            while (tk != 43 && tk != 0) { parse_stmt(); }
+            if (tk == 43) { next_token(); }
+        }
+        emit_val = $4C; emit_b(); // JMP loop_start
+        emit_word = loop_start; emit_w();
+        *b:exit_patch = (out_ptr - exit_patch - 1) & 255;
+        return;
+    }
+
+    // 10. if (cond) { ... }
+    if (tk == 5) {
+        next_token();
+        if (tk == 40) { next_token(); }
+        parse_expr();
+        cond_op = tk;
+        next_token();
+        parse_expr();
+        if (tk == 41) { next_token(); }
+        if (cond_op == 32) { emit_val = $D0; emit_b(); } // == -> BNE exit
+        else { emit_val = $F0; emit_b(); } // != -> BEQ exit
+        exit_patch = out_ptr;
+        emit_val = $00; emit_b();
+        if (tk == 42) {
+            next_token();
+            while (tk != 43 && tk != 0) { parse_stmt(); }
+            if (tk == 43) { next_token(); }
+        }
+        *b:exit_patch = (out_ptr - exit_patch - 1) & 255;
+        return;
+    }
+
+    next_token();
+}
+
+// -----------------------------------------------------------------------------
+// Pass 2: In-Place 65C02 Machine Code Peephole Optimizer
+// -----------------------------------------------------------------------------
+step pass2_peephole {
+    opt_count   = 0;
+    bytes_saved = 0;
+
+    if (code_start == 0 || code_start >= out_ptr) {
+        return;
+    }
+
+    scan_ptr = code_start;
+    while (scan_ptr < (out_ptr - 2)) {
+        op0 = *b:scan_ptr;
+        op1 = *b:(scan_ptr + 1);
+        op2 = *b:(scan_ptr + 2);
+
+        // Pattern 1: Redundant Load after Store
+        // STA $addr (8D lo hi) followed immediately by LDA $addr (AD lo hi)
+        if (op0 == $8D && (scan_ptr + 5) < out_ptr) {
+            op3 = *b:(scan_ptr + 3);
+            if (op3 == $AD) {
+                op4 = *b:(scan_ptr + 4);
+                if (op1 == op4 && op2 == *b:(scan_ptr + 5)) {
+                    // Turn LDA $addr into NOPs ($EA)
+                    *b:(scan_ptr + 3) = $EA;
+                    *b:(scan_ptr + 4) = $EA;
+                    *b:(scan_ptr + 5) = $EA;
+                    opt_count++;
+                    bytes_saved = bytes_saved + 3;
+                    scan_ptr = scan_ptr + 6;
+                } else {
+                    scan_ptr++;
+                }
+            } else {
+                scan_ptr++;
+            }
+        } else {
+            // Pattern 2: Tail Call Optimization (JSR target -> RTS => JMP target)
+            if (op0 == $20 && (scan_ptr + 3) < out_ptr) {
+                if (*b:(scan_ptr + 3) == $60) {
+                    *b:scan_ptr = $4C; // Convert JSR to JMP
+                    *b:(scan_ptr + 3) = $EA; // Convert RTS to NOP
+                    opt_count++;
+                    bytes_saved = bytes_saved + 1;
+                    scan_ptr = scan_ptr + 4;
+                } else {
+                    scan_ptr++;
+                }
+            } else {
+                // Pattern 3: Redundant Register Transfers TAX; TXA
+                if (op0 == $AA && op1 == $8A) {
+                    *b:(scan_ptr + 1) = $EA;
+                    opt_count++;
+                    bytes_saved = bytes_saved + 1;
+                    scan_ptr = scan_ptr + 2;
+                } else {
+                    // Pattern 4: TAY; TYA
+                    if (op0 == $A8 && op1 == $98) {
+                        *b:(scan_ptr + 1) = $EA;
+                        opt_count++;
+                        bytes_saved = bytes_saved + 1;
+                        scan_ptr = scan_ptr + 2;
+                    } else {
+                        scan_ptr++;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Compiler Driver
+// -----------------------------------------------------------------------------
+export step compile {
+    out_org       = emitcode;
+    out_ptr       = emitcode + 3;
+    next_var_addr = emitcode + 3;
+    code_start    = 0;
+    jmp_patched   = 0;
+    src_ptr       = srccode;
+    code_len      = 0;
+    sym_count     = 0;
+    cur_ch        = 0;
+    first_ch      = 0;
+    tk            = 0;
+    tok_val       = 0;
+    tok_hash      = 0;
+    idx           = 0;
+    emit_val      = 0;
+    emit_word     = 0;
+    cur_addr      = 0;
+    cur_size      = 1;
+    decl_size     = 1;
+    lhs_reg       = 0;
+    target_addr   = 0;
+    target_sz     = 1;
+    last_sym_hash = 0;
+    last_sym_addr = 0;
+    last_sym_size = 0;
+
+    // Pass 1: Parse and direct emit
+    next_char();
+    next_token();
+    while (tk != 0) {
+        parse_stmt();
+    }
+
+    // Pass 2: In-place peephole optimization
+    pass2_peephole();
+}
+
+export step compile_cxco {
+    compile();
+}
+
+export step main {
+    compile();
+}

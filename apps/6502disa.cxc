@@ -1,0 +1,307 @@
+// =============================================================================
+// 6502disa.cxc -- MOS 6502 / 65C02 Disassembler for CxC
+// Specification: v2.11.0 | Machine Profile: "cxcm"
+// Decodes 6502/65C02 machine code into structured assembly with hex offsets,
+// raw bytes, 3-character mnemonics, and addressing mode formatting.
+// =============================================================================
+module Disassembler6502;
+
+extern step cout:   0xFDED;
+extern step crout:  0xFD8E;
+extern step prbyte: 0xFDDA;
+extern step prword: 0xD058;
+
+packet DisaState {
+    w:dis_pc,
+    w:dis_end,
+    b:dis_op,
+    b:op_mode,
+    b:op_len,
+    w:operand_val,
+
+    // Instruction bytes
+    b:b0,
+    b:b1,
+    b:b2
+}
+
+// Forward declarations
+step decode_instruction;
+step print_mnemonic;
+step print_operand;
+step disa_step;
+step disa_range;
+step load_sample_code;
+
+// -----------------------------------------------------------------------------
+// Opcode Decoding & Addressing Modes
+// Modes:
+//   0 = Implied / Accumulator (1 byte)
+//   1 = Immediate #$XX        (2 bytes)
+//   2 = Zero Page $XX         (2 bytes)
+//   3 = Zero Page,X $XX,X     (2 bytes)
+//   4 = Absolute $XXXX        (3 bytes)
+//   5 = Absolute,X $XXXX,X    (3 bytes)
+//   6 = Absolute,Y $XXXX,Y    (3 bytes)
+//   7 = Indirect ($XXXX)      (3 bytes)
+//   8 = Relative $XXXX        (2 bytes)
+// -----------------------------------------------------------------------------
+step decode_instruction {
+    b0 = *b:dis_pc;
+    dis_op = b0;
+    op_len = 1;
+    op_mode = 0; // Default: Implied
+
+    // Immediate ($A9 LDA, $A2 LDX, $A0 LDY, $C9 CMP, $E0 CPX, $C0 CPY, $69 ADC, $E9 SBC, $29 AND, $09 ORA, $49 EOR)
+    if (dis_op == $A9 || dis_op == $A2 || dis_op == $A0 || dis_op == $C9 || dis_op == $E0 || dis_op == $C0 ||
+        dis_op == $69 || dis_op == $E9 || dis_op == $29 || dis_op == $09 || dis_op == $49) {
+        op_mode = 1; op_len = 2;
+        b1 = *b:(dis_pc + 1);
+        operand_val = b1;
+        return;
+    }
+
+    // Relative Branches ($D0 BNE, $F0 BEQ, $90 BCC, $B0 BCS, $10 BPL, $30 BMI, $80 BRA)
+    if (dis_op == $D0 || dis_op == $F0 || dis_op == $90 || dis_op == $B0 || dis_op == $10 || dis_op == $30 || dis_op == $80) {
+        op_mode = 8; op_len = 2;
+        b1 = *b:(dis_pc + 1);
+        if (b1 >= 128) {
+            operand_val = (dis_pc + 2) - (256 - b1);
+        } else {
+            operand_val = (dis_pc + 2) + b1;
+        }
+        return;
+    }
+
+    // Absolute ($8D STA, $8E STX, $8C STY, $9C STZ, $AD LDA, $AE LDX, $AC LDY, $4C JMP, $20 JSR, $EE INC, $CE DEC)
+    if (dis_op == $8D || dis_op == $8E || dis_op == $8C || dis_op == $9C || dis_op == $AD || dis_op == $AE ||
+        dis_op == $AC || dis_op == $4C || dis_op == $20 || dis_op == $EE || dis_op == $CE) {
+        op_mode = 4; op_len = 3;
+        b1 = *b:(dis_pc + 1);
+        b2 = *b:(dis_pc + 2);
+        operand_val = b1 | (b2 << 8);
+        return;
+    }
+
+    // Absolute,X ($BD LDA, $9D STA)
+    if (dis_op == $BD || dis_op == $9D) {
+        op_mode = 5; op_len = 3;
+        b1 = *b:(dis_pc + 1);
+        b2 = *b:(dis_pc + 2);
+        operand_val = b1 | (b2 << 8);
+        return;
+    }
+
+    // Absolute,Y ($B9 LDA, $99 STA)
+    if (dis_op == $B9 || dis_op == $99) {
+        op_mode = 6; op_len = 3;
+        b1 = *b:(dis_pc + 1);
+        b2 = *b:(dis_pc + 2);
+        operand_val = b1 | (b2 << 8);
+        return;
+    }
+
+    // Zero Page ($A5 LDA, $85 STA, $A6 LDX, $86 STX, $A4 LDY, $84 STY, $E6 INC, $C6 DEC)
+    if (dis_op == $A5 || dis_op == $85 || dis_op == $A6 || dis_op == $86 || dis_op == $A4 || dis_op == $84 ||
+        dis_op == $E6 || dis_op == $C6) {
+        op_mode = 2; op_len = 2;
+        b1 = *b:(dis_pc + 1);
+        operand_val = b1;
+        return;
+    }
+
+    return;
+}
+
+// -----------------------------------------------------------------------------
+// Mnemonic Printer
+// -----------------------------------------------------------------------------
+step print_mnemonic {
+    if (dis_op == $A9 || dis_op == $AD || dis_op == $BD || dis_op == $B9 || dis_op == $A5) { print("LDA "); return; }
+    if (dis_op == $A2 || dis_op == $AE || dis_op == $A6) { print("LDX "); return; }
+    if (dis_op == $A0 || dis_op == $AC || dis_op == $A4) { print("LDY "); return; }
+    if (dis_op == $8D || dis_op == $9D || dis_op == $99 || dis_op == $85) { print("STA "); return; }
+    if (dis_op == $8E || dis_op == $86) { print("STX "); return; }
+    if (dis_op == $8C || dis_op == $84) { print("STY "); return; }
+    if (dis_op == $9C) { print("STZ "); return; }
+
+    if (dis_op == $AA) { print("TAX "); return; }
+    if (dis_op == $8A) { print("TXA "); return; }
+    if (dis_op == $A8) { print("TAY "); return; }
+    if (dis_op == $98) { print("TYA "); return; }
+    if (dis_op == $BA) { print("TSX "); return; }
+    if (dis_op == $9A) { print("TXS "); return; }
+
+    if (dis_op == $E8) { print("INX "); return; }
+    if (dis_op == $CA) { print("DEX "); return; }
+    if (dis_op == $C8) { print("INY "); return; }
+    if (dis_op == $88) { print("DEY "); return; }
+
+    if (dis_op == $EE || dis_op == $E6) { print("INC "); return; }
+    if (dis_op == $CE || dis_op == $C6) { print("DEC "); return; }
+
+    if (dis_op == $48) { print("PHA "); return; }
+    if (dis_op == $68) { print("PLA "); return; }
+    if (dis_op == $08) { print("PHP "); return; }
+    if (dis_op == $28) { print("PLP "); return; }
+    if (dis_op == $DA) { print("PHX "); return; }
+    if (dis_op == $FA) { print("PLX "); return; }
+    if (dis_op == $5A) { print("PHY "); return; }
+    if (dis_op == $7A) { print("PLY "); return; }
+
+    if (dis_op == $69) { print("ADC "); return; }
+    if (dis_op == $E9) { print("SBC "); return; }
+    if (dis_op == $C9) { print("CMP "); return; }
+    if (dis_op == $E0) { print("CPX "); return; }
+    if (dis_op == $C0) { print("CPY "); return; }
+    if (dis_op == $29) { print("AND "); return; }
+    if (dis_op == $09) { print("ORA "); return; }
+    if (dis_op == $49) { print("EOR "); return; }
+
+    if (dis_op == $18) { print("CLC "); return; }
+    if (dis_op == $38) { print("SEC "); return; }
+    if (dis_op == $58) { print("CLI "); return; }
+    if (dis_op == $78) { print("SEI "); return; }
+    if (dis_op == $D8) { print("CLD "); return; }
+    if (dis_op == $F8) { print("SED "); return; }
+    if (dis_op == $B8) { print("CLV "); return; }
+    if (dis_op == $EA) { print("NOP "); return; }
+
+    if (dis_op == $4C) { print("JMP "); return; }
+    if (dis_op == $20) { print("JSR "); return; }
+    if (dis_op == $60) { print("RTS "); return; }
+    if (dis_op == $00) { print("BRK "); return; }
+
+    if (dis_op == $D0) { print("BNE "); return; }
+    if (dis_op == $F0) { print("BEQ "); return; }
+    if (dis_op == $90) { print("BCC "); return; }
+    if (dis_op == $B0) { print("BCS "); return; }
+    if (dis_op == $10) { print("BPL "); return; }
+    if (dis_op == $30) { print("BMI "); return; }
+    if (dis_op == $80) { print("BRA "); return; }
+
+    print("??? ");
+}
+
+// -----------------------------------------------------------------------------
+// Operand Formatter
+// -----------------------------------------------------------------------------
+step print_operand {
+    // Mode 0: Implied -> no operand
+    if (op_mode == 0) {
+        return;
+    }
+
+    // Mode 1: Immediate #$XX
+    if (op_mode == 1) {
+        print("#$");
+        _A = operand_val & 255;
+        prbyte();
+        return;
+    }
+
+    // Mode 2: Zero Page $XX
+    if (op_mode == 2) {
+        print("$");
+        _A = operand_val & 255;
+        prbyte();
+        return;
+    }
+
+    // Mode 3: Zero Page,X $XX,X
+    if (op_mode == 3) {
+        print("$");
+        _A = operand_val & 255;
+        prbyte();
+        print(",X");
+        return;
+    }
+
+    // Mode 4: Absolute $XXXX or Relative Target
+    if (op_mode == 4 || op_mode == 8) {
+        print("$");
+        prword(operand_val);
+        return;
+    }
+
+    // Mode 5: Absolute,X $XXXX,X
+    if (op_mode == 5) {
+        print("$");
+        prword(operand_val);
+        print(",X");
+        return;
+    }
+
+    // Mode 6: Absolute,Y $XXXX,Y
+    if (op_mode == 6) {
+        print("$");
+        prword(operand_val);
+        print(",Y");
+        return;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Single Disassembly Line Step
+// -----------------------------------------------------------------------------
+step disa_step {
+    decode_instruction();
+
+    // 1. Address: "$0400: "
+    print("$");
+    prword(dis_pc);
+    print(": ");
+
+    // 2. Raw Hex Bytes (padded to 9 characters: "XX YY ZZ ")
+    _A = b0; prbyte(); print(" ");
+    if (op_len >= 2) { _A = b1; prbyte(); print(" "); } else { print("   "); }
+    if (op_len >= 3) { _A = b2; prbyte(); print(" "); } else { print("   "); }
+    print(" ");
+
+    // 3. Mnemonic & Operand
+    print_mnemonic();
+    print_operand();
+    println();
+
+    dis_pc = dis_pc + op_len;
+}
+
+step disa_range {
+    while (dis_pc < dis_end) {
+        disa_step();
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Sample Code Setup ($0400..$0411)
+// -----------------------------------------------------------------------------
+step load_sample_code {
+    *b:$0400 = $A2; *b:$0401 = $00;                 // LDX #$00
+    *b:$0402 = $BD; *b:$0403 = $11; *b:$0404 = $04; // LDA $0411,X
+    *b:$0405 = $F0; *b:$0406 = $07;                 // BEQ $040E
+    *b:$0407 = $8D; *b:$0408 = $00; *b:$0409 = $CC; // STA $CC00
+    *b:$040A = $E8;                                 // INX
+    *b:$040B = $4C; *b:$040C = $02; *b:$040D = $04; // JMP $0402
+    *b:$040E = $8D; *b:$040F = $12; *b:$0410 = $CC; // STA $CC12
+    *b:$0411 = $60;                                 // RTS
+}
+
+export step run {
+    println();
+    print("=================================================================\n");
+    print("      6502disa v2.11.0 -- MOS 6502/65C02 Native Disassembler     \n");
+    print("=================================================================\n");
+
+    load_sample_code();
+
+    dis_pc  = $0400;
+    dis_end = $0412;
+    disa_range();
+
+    println();
+    print("=================================================================\n");
+    print("  Disassembly complete.\n");
+    print("=================================================================\n");
+
+    return 0;
+}

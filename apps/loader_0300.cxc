@@ -1,0 +1,67 @@
+// =============================================================================
+// loader_0300.cxc — Apple // DOS 3.3 & cx65 Page 3 ($0300) Interactive Loader
+// =============================================================================
+// Resident: $0300 (CALL 768)
+// Target  : Apple // DOS 3.3 & cx65 Virtual Computer
+// =============================================================================
+module Loader0300
+
+packet LoaderState {
+    src_origin:  r0,
+    tgt_origin:  r1,
+    code_size:   r2
+}
+
+step banner {
+    print("==================================================")
+    print("    CxC-C WORKBENCH & INTERACTIVE LOADER ($0300) ")
+    print("==================================================")
+    print("Resident Memory Map:")
+    print("  * Page 3 Entry Point   : $0300 (CALL 768)")
+    print("  * Default Source Base  : $4000 (BLOAD PROG.C,A$4000)")
+    print("  * Default Target Origin: $0A00 (CALL 2560 / BRUN PROG.B)")
+    print("==================================================")
+    return 1
+}
+
+step run_loader {
+    banner()
+
+    src_origin = 0x4000
+    tgt_origin = 0x0A00
+
+    print("")
+    print("Interactive Configuration:")
+    print("  1. Filename            : PROG.C")
+    print("  2. Load Source Buffer  : $4000")
+    print("  3. Compile Target Base : $0A00")
+    print("")
+
+    // Issue virtual DOS 3.3 BLOAD sequence
+    print("[*] DOS 3.3: <Ctrl-D>BLOAD PROG.C,A$4000")
+    print("[*] Initiating single-pass compilation via cxc-c...")
+
+    // In native execution, compiler returns code length
+    code_size = 0x0180
+
+    print("")
+    print("==================================================")
+    print("       COMPILATION COMPLETED SUCCESSFULLY!        ")
+    print("==================================================")
+    print("Generated Native Code Size : $0180 (384 bytes)")
+    print("Target Memory Origin       : $0A00")
+    print("")
+    print("TO SAVE YOUR PROGRAM TO DISK (Apple DOS 3.3):")
+    print("  ]BSAVE PROG.B,A$0A00,L$0180")
+    print("")
+    print("TO EXECUTE YOUR COMPILED PROGRAM:")
+    print("  ]BRUN PROG.B")
+    print("  - OR -")
+    print("  ]CALL 2560")
+    print("==================================================")
+    return code_size
+}
+
+export step main {
+    return run_loader()
+}

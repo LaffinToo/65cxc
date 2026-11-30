@@ -1,0 +1,17 @@
+// test_multiline_string.cxc - Verify multi-line string literal support
+module TestMultilineString
+
+table:w msgs = [
+    "Line 1
+Line 2
+Line 3"
+];
+
+export step run {
+    print("Multi-line:
+Alpha
+Beta
+Gamma");
+    println();
+    return 0;
+}

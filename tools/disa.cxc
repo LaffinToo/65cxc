@@ -1,0 +1,340 @@
+// =============================================================================
+// disa.cxc -- Host Streaming MOS 6502 / 65C02 Disassembler Tool
+// Specification: v2.11.0 | Machine Profile: "cxcm"
+//
+// Pipeline Usage:
+//   ./cxc --run tools/disa.cxc < binary.bin > assembly.s
+// =============================================================================
+module HostDisassembler;
+
+extern step cout:     0xFDED;
+extern step crout:    0xFD8E;
+extern step prbyte:   0xFDDA;
+extern step prword:   0xD058;
+extern step cin:      0xFD0C;
+extern step io_kbhit: 0xD004;
+
+packet DisaState {
+    w:dis_pc,
+    w:dis_end,
+    b:dis_op,
+    b:op_mode,
+    b:op_len,
+    w:operand_val,
+
+    // Instruction bytes
+    b:b0,
+    b:b1,
+    b:b2,
+
+    // Stream loader
+    w:load_addr,
+    b:stream_byte
+}
+
+// Forward declarations
+step decode_instruction;
+step print_mnemonic;
+step print_operand;
+step disa_step;
+step disa_range;
+
+// -----------------------------------------------------------------------------
+// Opcode Decoding & Addressing Modes
+// Modes:
+//   0 = Implied / Accumulator (1 byte)
+//   1 = Immediate #$XX        (2 bytes)
+//   2 = Zero Page $XX         (2 bytes)
+//   3 = Zero Page,X $XX,X     (2 bytes)
+//   4 = Absolute $XXXX        (3 bytes)
+//   5 = Absolute,X $XXXX,X    (3 bytes)
+//   6 = Absolute,Y $XXXX,Y    (3 bytes)
+//   7 = Indirect ($XXXX)      (3 bytes)
+//   8 = Relative $XXXX        (2 bytes)
+// -----------------------------------------------------------------------------
+step decode_instruction {
+    b0 = *b:dis_pc;
+    dis_op = b0;
+    op_len = 1;
+    op_mode = 0; // Default: Implied
+
+    // Immediate ($A9 LDA, $A2 LDX, $A0 LDY, $C9 CMP, $E0 CPX, $C0 CPY, $69 ADC, $E9 SBC, $29 AND, $09 ORA, $49 EOR)
+    if (dis_op == $A9 || dis_op == $A2 || dis_op == $A0 || dis_op == $C9 || dis_op == $E0 || dis_op == $C0 ||
+        dis_op == $69 || dis_op == $E9 || dis_op == $29 || dis_op == $09 || dis_op == $49) {
+        op_mode = 1; op_len = 2;
+        b1 = *b:(dis_pc + 1);
+        operand_val = b1;
+        return;
+    }
+
+    // Zero Page ($A5, $85, $A6, $86, $A4, $84, $E4, $C4, $65, $E5, $25, $05, $45, $C5, $E6, $C6, $06, $26, $46, $66, $64)
+    if (dis_op == $A5 || dis_op == $85 || dis_op == $A6 || dis_op == $86 || dis_op == $A4 || dis_op == $84 ||
+        dis_op == $65 || dis_op == $E5 || dis_op == $25 || dis_op == $05 || dis_op == $45 || dis_op == $C5 ||
+        dis_op == $E6 || dis_op == $C6 || dis_op == $06 || dis_op == $26 || dis_op == $46 || dis_op == $66 ||
+        dis_op == $64 || dis_op == $E4 || dis_op == $C4) {
+        op_mode = 2; op_len = 2;
+        b1 = *b:(dis_pc + 1);
+        operand_val = b1;
+        return;
+    }
+
+    // Zero Page,X ($B5, $95, $94, $B4, $75, $F5, $35, $15, $55, $D5, $F6, $D6, $16, $36, $56, $76, $74)
+    if (dis_op == $B5 || dis_op == $95 || dis_op == $94 || dis_op == $B4 || dis_op == $75 || dis_op == $F5 ||
+        dis_op == $35 || dis_op == $15 || dis_op == $55 || dis_op == $D5 || dis_op == $F6 || dis_op == $D6 ||
+        dis_op == $16 || dis_op == $36 || dis_op == $56 || dis_op == $76 || dis_op == $74) {
+        op_mode = 3; op_len = 2;
+        b1 = *b:(dis_pc + 1);
+        operand_val = b1;
+        return;
+    }
+
+    // Relative Branch ($F0 BEQ, $D0 BNE, $30 BMI, $10 BPL, $B0 BCS, $90 BCC, $70 BVS, $50 BVC, $80 BRA)
+    if (dis_op == $F0 || dis_op == $D0 || dis_op == $30 || dis_op == $10 || dis_op == $B0 || dis_op == $90 ||
+        dis_op == $70 || dis_op == $50 || dis_op == $80) {
+        op_mode = 8; op_len = 2;
+        b1 = *b:(dis_pc + 1);
+        if (b1 < $80) {
+            operand_val = dis_pc + 2 + b1;
+        } else {
+            operand_val = dis_pc + 2 + b1 - 256;
+        }
+        return;
+    }
+
+    // Absolute ($AD LDA, $8D STA, $AE LDX, $8E STX, $AC LDY, $8C STY, $4C JMP, $20 JSR, $6D ADC, $ED SBC,
+    //            $CD CMP, $EC CPX, $CC CPY, $2D AND, $0D ORA, $4D EOR, $EE INC, $CE DEC, $9C STZ)
+    if (dis_op == $AD || dis_op == $8D || dis_op == $AE || dis_op == $8E || dis_op == $AC || dis_op == $8C ||
+        dis_op == $4C || dis_op == $20 || dis_op == $6D || dis_op == $ED || dis_op == $CD || dis_op == $EC ||
+        dis_op == $CC || dis_op == $2D || dis_op == $0D || dis_op == $4D || dis_op == $EE || dis_op == $CE ||
+        dis_op == $0E || dis_op == $2E || dis_op == $4E || dis_op == $6E || dis_op == $9C) {
+        op_mode = 4; op_len = 3;
+        b1 = *b:(dis_pc + 1);
+        b2 = *b:(dis_pc + 2);
+        operand_val = b1 | (b2 << 8);
+        return;
+    }
+
+    // Absolute,X ($BD LDA, $9D STA, $BC LDY, $7D ADC, $FD SBC, $DD CMP, $3D AND, $1D ORA, $5D EOR, $FE INC, $DE DEC, $9E STZ)
+    if (dis_op == $BD || dis_op == $9D || dis_op == $BC || dis_op == $7D || dis_op == $FD || dis_op == $DD ||
+        dis_op == $3D || dis_op == $1D || dis_op == $5D || dis_op == $FE || dis_op == $DE || dis_op == $9E) {
+        op_mode = 5; op_len = 3;
+        b1 = *b:(dis_pc + 1);
+        b2 = *b:(dis_pc + 2);
+        operand_val = b1 | (b2 << 8);
+        return;
+    }
+
+    // Absolute,Y ($B9 LDA, $99 STA, $BE LDX, $79 ADC, $F9 SBC, $D9 CMP, $39 AND, $19 ORA, $59 EOR)
+    if (dis_op == $B9 || dis_op == $99 || dis_op == $BE || dis_op == $79 || dis_op == $F9 || dis_op == $D9 ||
+        dis_op == $39 || dis_op == $19 || dis_op == $59) {
+        op_mode = 6; op_len = 3;
+        b1 = *b:(dis_pc + 1);
+        b2 = *b:(dis_pc + 2);
+        operand_val = b1 | (b2 << 8);
+        return;
+    }
+
+    // Indirect ($6C JMP, $7C JMP (abs,X))
+    if (dis_op == $6C || dis_op == $7C) {
+        op_mode = 7; op_len = 3;
+        b1 = *b:(dis_pc + 1);
+        b2 = *b:(dis_pc + 2);
+        operand_val = b1 | (b2 << 8);
+        return;
+    }
+
+    return;
+}
+
+// -----------------------------------------------------------------------------
+// Mnemonic Output
+// -----------------------------------------------------------------------------
+step print_mnemonic {
+    if (dis_op == $A9 || dis_op == $A5 || dis_op == $B5 || dis_op == $AD || dis_op == $BD || dis_op == $B9) { print("LDA "); return; }
+    if (dis_op == $A2 || dis_op == $A6 || dis_op == $AE || dis_op == $BE) { print("LDX "); return; }
+    if (dis_op == $A0 || dis_op == $A4 || dis_op == $B4 || dis_op == $AC || dis_op == $BC) { print("LDY "); return; }
+    if (dis_op == $85 || dis_op == $95 || dis_op == $8D || dis_op == $9D || dis_op == $99) { print("STA "); return; }
+    if (dis_op == $86 || dis_op == $8E || dis_op == $96) { print("STX "); return; }
+    if (dis_op == $84 || dis_op == $8C || dis_op == $94) { print("STY "); return; }
+    if (dis_op == $64 || dis_op == $74 || dis_op == $9C || dis_op == $9E) { print("STZ "); return; }
+    if (dis_op == $4C || dis_op == $6C || dis_op == $7C) { print("JMP "); return; }
+    if (dis_op == $20) { print("JSR "); return; }
+    if (dis_op == $60) { print("RTS "); return; }
+    if (dis_op == $40) { print("RTI "); return; }
+    if (dis_op == $00) { print("BRK "); return; }
+    if (dis_op == $EA) { print("NOP "); return; }
+    if (dis_op == $F0) { print("BEQ "); return; }
+    if (dis_op == $D0) { print("BNE "); return; }
+    if (dis_op == $30) { print("BMI "); return; }
+    if (dis_op == $10) { print("BPL "); return; }
+    if (dis_op == $B0) { print("BCS "); return; }
+    if (dis_op == $90) { print("BCC "); return; }
+    if (dis_op == $70) { print("BVS "); return; }
+    if (dis_op == $50) { print("BVC "); return; }
+    if (dis_op == $80) { print("BRA "); return; }
+    if (dis_op == $E8) { print("INX "); return; }
+    if (dis_op == $C8) { print("INY "); return; }
+    if (dis_op == $CA) { print("DEX "); return; }
+    if (dis_op == $88) { print("DEY "); return; }
+    if (dis_op == $1A || dis_op == $E6 || dis_op == $F6 || dis_op == $EE || dis_op == $FE) { print("INC "); return; }
+    if (dis_op == $3A || dis_op == $C6 || dis_op == $D6 || dis_op == $CE || dis_op == $DE) { print("DEC "); return; }
+    if (dis_op == $18) { print("CLC "); return; }
+    if (dis_op == $38) { print("SEC "); return; }
+    if (dis_op == $58) { print("CLI "); return; }
+    if (dis_op == $78) { print("SEI "); return; }
+    if (dis_op == $B8) { print("CLV "); return; }
+    if (dis_op == $D8) { print("CLD "); return; }
+    if (dis_op == $F8) { print("SED "); return; }
+    if (dis_op == $AA) { print("TAX "); return; }
+    if (dis_op == $8A) { print("TXA "); return; }
+    if (dis_op == $A8) { print("TAY "); return; }
+    if (dis_op == $98) { print("TYA "); return; }
+    if (dis_op == $BA) { print("TSX "); return; }
+    if (dis_op == $9A) { print("TXS "); return; }
+    if (dis_op == $48) { print("PHA "); return; }
+    if (dis_op == $68) { print("PLA "); return; }
+    if (dis_op == $08) { print("PHP "); return; }
+    if (dis_op == $28) { print("PLP "); return; }
+    if (dis_op == $DA) { print("PHX "); return; }
+    if (dis_op == $FA) { print("PLX "); return; }
+    if (dis_op == $5A) { print("PHY "); return; }
+    if (dis_op == $7A) { print("PLY "); return; }
+
+    print("??? ");
+    return;
+}
+
+// -----------------------------------------------------------------------------
+// Operand Formatting Output
+// -----------------------------------------------------------------------------
+step print_operand {
+    if (op_mode == 0) {
+        // Implied / Accumulator
+        return;
+    }
+    if (op_mode == 1) {
+        // Immediate: #$XX
+        print("#$");
+        _A = operand_val & 255; prbyte();
+        return;
+    }
+    if (op_mode == 2) {
+        // Zero Page: $XX
+        print("$");
+        _A = operand_val & 255; prbyte();
+        return;
+    }
+    if (op_mode == 3) {
+        // Zero Page,X: $XX,X
+        print("$");
+        _A = operand_val & 255; prbyte();
+        print(",X");
+        return;
+    }
+    if (op_mode == 4 || op_mode == 8) {
+        // Absolute or Relative target: $XXXX
+        print("$");
+        _A = (operand_val >> 8) & 255; prbyte();
+        _A = operand_val & 255; prbyte();
+        return;
+    }
+    if (op_mode == 5) {
+        // Absolute,X: $XXXX,X
+        print("$");
+        _A = (operand_val >> 8) & 255; prbyte();
+        _A = operand_val & 255; prbyte();
+        print(",X");
+        return;
+    }
+    if (op_mode == 6) {
+        // Absolute,Y: $XXXX,Y
+        print("$");
+        _A = (operand_val >> 8) & 255; prbyte();
+        _A = operand_val & 255; prbyte();
+        print(",Y");
+        return;
+    }
+    if (op_mode == 7) {
+        // Indirect: ($XXXX)
+        print("($");
+        _A = (operand_val >> 8) & 255; prbyte();
+        _A = operand_val & 255; prbyte();
+        print(")");
+        return;
+    }
+    return;
+}
+
+// -----------------------------------------------------------------------------
+// Disassemble Single Instruction at dis_pc
+// -----------------------------------------------------------------------------
+step disa_step {
+    decode_instruction();
+
+    // Print Address: "$XXXX: "
+    print("$");
+    _A = (dis_pc >> 8) & 255; prbyte();
+    _A = dis_pc & 255; prbyte();
+    print(": ");
+
+    // Print Raw Hex Bytes
+    if (op_len == 1) {
+        _A = b0; prbyte();
+        print("        ");
+    } else {
+        if (op_len == 2) {
+            _A = b0; prbyte(); print(" ");
+            _A = b1; prbyte();
+            print("     ");
+        } else {
+            _A = b0; prbyte(); print(" ");
+            _A = b1; prbyte(); print(" ");
+            _A = b2; prbyte();
+            print("  ");
+        }
+    }
+
+    print_mnemonic();
+    print_operand();
+    println();
+
+    dis_pc = dis_pc + op_len;
+    return;
+}
+
+// -----------------------------------------------------------------------------
+// Disassemble Range: dis_pc -> dis_end
+// -----------------------------------------------------------------------------
+step disa_range {
+    while (dis_pc < dis_end) {
+        disa_step();
+    }
+    return;
+}
+
+// =============================================================================
+// CLI Entry Point (Host Stream Pipeline)
+// =============================================================================
+
+export step run {
+    load_addr = $0400;
+
+    // Stream raw binary bytes from standard input until EOF
+    io_kbhit();
+    while (_A != 0) {
+        cin();
+        stream_byte = _A;
+        *b:load_addr = stream_byte;
+        load_addr++;
+        if (load_addr >= $C000) { break; } // safety ceiling
+        io_kbhit();
+    }
+
+    if (load_addr > $0400) {
+        dis_pc  = $0400;
+        dis_end = load_addr;
+        disa_range();
+    }
+
+    return 0;
+}

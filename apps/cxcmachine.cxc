@@ -1,0 +1,683 @@
+// =============================================================================
+// cxcmachine.cxc -- W65C02S Headless Virtual Machine & I/O Engine
+// Specification: v2.11.1 | Machine Profile: "cxcm"
+// Memory Architecture:
+//   $0000..$00FF: Zero Page (256 B)
+//     $0002..$0007: CxC Interpreter Register Pairs (zp_ptr, zp_t0, zp_t1)
+//     $0010..$0016: 7-Byte MMIO Control Block (I/O Subsystem DMA Interface)
+//   $0100..$01FF: Hardware Stack (256 B)
+//   $0200..$CFFF: Contiguous User Application RAM (51.5 KiB)
+//   $D000..$FFFF: 12KB System ROM ($D000: Init/Shell, $FFFA..$FFFF: Vectors)
+//
+// MMIO Control Block ($0010..$0016):
+//   $0010: Direction  (0 = READ [subsystem -> RAM], 1 = WRITE [RAM -> subsystem])
+//   $0011: Source     (16-bit little-endian CPU memory address)
+//   $0013: Length     (16-bit little-endian transfer length)
+//   $0015: Command    (1=PEEK, 2=CONSUME, 3=STAGE, 4=COMMIT) -- WRITING TRIGGERS DMA!
+//   $0016: Status     (0=OK, 1=BUSY, 2=INVALID_LEN, 3=SRC_RANGE, 4=DST_RANGE,
+//                      5=ADDR_WRAP, 6=BUFFER_ERR, 7=HALT)
+// =============================================================================
+module CxCMachine;
+
+// Built-in / Host Console System Calls
+extern step cout:     0xFDED;
+extern step crout:    0xFD8E;
+extern step prbyte:   0xFDDA;
+extern step prword:   0xD058;
+extern step io_kbhit: 0xD004;
+extern step io_getc:  0xD008;
+
+// MMIO Command & Status Definitions ($0010..$0016)
+//   $0010: Direction  (0 = READ [subsystem -> RAM], 1 = WRITE [RAM -> subsystem])
+//   $0011: Source     (16-bit little-endian CPU memory address)
+//   $0013: Length     (16-bit little-endian transfer length)
+//   $0015: Command    (1=PEEK, 2=CONSUME, 3=STAGE, 4=COMMIT, 5=HALT)
+//   $0016: Status     (0=OK, 1=BUSY, 2=INVALID_LEN, 3=SRC_RANGE, 4=DST_RANGE,
+//                      5=ADDR_WRAP, 6=BUFFER_ERR)
+
+packet MachineState {
+    // Guest CPU Registers
+    b:reg_a,
+    b:reg_x,
+    b:reg_y,
+    b:reg_sp,
+    b:reg_p,
+    w:reg_pc,
+
+    // Hypervisor State
+    b:halted,
+    b:exit_code,
+    w:step_count,
+    w:cycle_count,
+    w:max_steps,
+
+    // Subsystem Private Ring Buffers (512-byte capacity each)
+    b:rx_buf[512],
+    w:rx_head,
+    w:rx_tail,
+    w:rx_count,
+
+    b:tx_buf[512],
+    w:tx_head,
+    w:tx_tail,
+    w:tx_staged_count,
+
+    // Memory Bus Registers
+    w:bus_addr,
+    b:bus_val,
+    w:bus_val16,
+
+    // Evaluation Scratchpad
+    w:eff_addr,
+    b:cur_op,
+    b:op_val,
+    w:temp_w,
+    b:temp_b,
+    b:branch_rel,
+    b:branch_taken
+}
+
+// Forward declarations
+step mem_read;
+step mem_write;
+step mem_read_w;
+step push_b;
+step pop_b;
+step push_w;
+step pop_w;
+step set_nz;
+step init_machine;
+step cpu_step;
+step run_machine;
+step load_selftest;
+step execute_io_transfer;
+
+// -----------------------------------------------------------------------------
+// I/O Subsystem DMA Transfer Engine
+// Triggered on write to MMIO Control Block Command Register ($0015)
+// All transfers validated atomically before any bytes or pointers move!
+// -----------------------------------------------------------------------------
+step execute_io_transfer {
+    // Read parameters from ZP control block ($0010..$0015)
+    bus_addr = $0010; mem_read(); b:dir = bus_val;
+    bus_addr = $0011; mem_read_w(); w:src_addr = bus_val16;
+    bus_addr = $0013; mem_read_w(); w:xfer_len = bus_val16;
+    bus_addr = $0015; mem_read(); b:cmd = bus_val;
+
+    // Command: HALT ($05)
+    if (cmd == 5) {
+        halted = 1;
+        exit_code = 0;
+        bus_addr = $0016; bus_val = 0; mem_write();
+        return;
+    }
+
+    // Validation 1: Transfer length check
+    if (xfer_len == 0 || xfer_len > 512) {
+        bus_addr = $0016; bus_val = 2; mem_write(); // STAT_INVALID_LEN
+        return;
+    }
+
+    // Validation 2: Source boundary check (must be within user RAM $0200..$CFFF)
+    if (src_addr < $0200) {
+        bus_addr = $0016; bus_val = 3; mem_write(); // STAT_SRC_RANGE
+        return;
+    }
+
+    // Validation 3: 16-bit address wrap check
+    if (src_addr + xfer_len < src_addr) {
+        bus_addr = $0016; bus_val = 5; mem_write(); // STAT_ADDR_WRAP
+        return;
+    }
+
+    // Validation 4: Target ROM crossing check (must not cross into $D000)
+    if ((src_addr + xfer_len) > $D000) {
+        bus_addr = $0016; bus_val = 4; mem_write(); // STAT_DST_RANGE
+        return;
+    }
+
+    // Transfer Direction: READ (0 = Subsystem RX Buffer -> CPU RAM)
+    if (dir == 0) {
+        if (cmd == 1 || cmd == 2) { // 1=PEEK, 2=CONSUME
+            // Buffer capacity validation
+            if (rx_count < xfer_len) {
+                bus_addr = $0016; bus_val = 6; mem_write(); // STAT_BUFFER_ERR
+                return;
+            }
+
+            // Atomic Copy: Subsystem RX Buffer -> Guest CPU RAM
+            w:curr_tail = rx_tail;
+            w:i = 0;
+            while (i < xfer_len) {
+                bus_addr = src_addr + i;
+                bus_val = rx_buf[curr_tail];
+                *b:bus_addr = bus_val;
+                curr_tail = (curr_tail + 1) & 511;
+                i++;
+            }
+
+            // Only advance buffer pointers if CONSUME
+            if (cmd == 2) {
+                rx_tail = curr_tail;
+                rx_count = rx_count - xfer_len;
+            }
+
+            bus_addr = $0016; bus_val = 0; mem_write(); // STAT_OK
+            return;
+        }
+    }
+
+    // Transfer Direction: WRITE (1 = CPU RAM -> Subsystem TX Buffer)
+    if (dir == 1) {
+        if (cmd == 3 || cmd == 4) { // 3=STAGE, 4=COMMIT
+            w:free_space = 512 - tx_staged_count;
+            if (free_space < xfer_len) {
+                bus_addr = $0016; bus_val = 6; mem_write(); // STAT_BUFFER_ERR
+                return;
+            }
+
+            // Atomic Copy: Guest CPU RAM -> Subsystem TX Buffer
+            w:curr_head = tx_head;
+            w:i = 0;
+            while (i < xfer_len) {
+                bus_addr = src_addr + i;
+                bus_val = *b:bus_addr;
+                tx_buf[curr_head] = bus_val;
+                curr_head = (curr_head + 1) & 511;
+                i++;
+            }
+
+            tx_head = curr_head;
+            tx_staged_count = tx_staged_count + xfer_len;
+
+            // If COMMIT ($04), flush staged bytes directly to host console
+            if (cmd == 4) {
+                while (tx_tail != tx_head) {
+                    _A = tx_buf[tx_tail];
+                    cout();
+                    tx_tail = (tx_tail + 1) & 511;
+                }
+                tx_staged_count = 0;
+            }
+
+            bus_addr = $0016; bus_val = 0; mem_write(); // STAT_OK
+            return;
+        }
+    }
+
+    bus_addr = $0016; bus_val = 6; mem_write(); // STAT_BUFFER_ERR
+}
+
+// -----------------------------------------------------------------------------
+// Guest Memory Access Routines
+// Full contiguous RAM ($0000..$CFFF) and ROM ($D000..$FFFF)
+// Writing to $0015 triggers the atomic DMA engine
+// -----------------------------------------------------------------------------
+step mem_read {
+    bus_val = *b:bus_addr;
+}
+
+step mem_write {
+    // ROM Window ($D000..$FFFF) is Write-Protected
+    if (bus_addr >= $D000) {
+        return;
+    }
+
+    // Direct write to Guest RAM
+    *b:bus_addr = bus_val & 255;
+
+    // Trigger MMIO Subsystem DMA when Command byte ($0015) is written
+    if (bus_addr == $0015) {
+        execute_io_transfer();
+    }
+}
+
+step mem_read_w {
+    mem_read();
+    w:w_lo = bus_val;
+
+    bus_addr++;
+    mem_read();
+    w:w_hi = bus_val;
+
+    bus_val16 = w_lo | (w_hi << 8);
+}
+
+// -----------------------------------------------------------------------------
+// CPU Status Flag & Stack Helpers
+// Flags: N(128) V(64) -(32) B(16) D(8) I(4) Z(2) C(1)
+// -----------------------------------------------------------------------------
+step set_nz {
+    if (temp_b == 0) {
+        reg_p = reg_p | 2;
+    } else {
+        reg_p = reg_p & 253; // ~2
+    }
+    if ((temp_b & 128) != 0) {
+        reg_p = reg_p | 128;
+    } else {
+        reg_p = reg_p & 127; // ~128
+    }
+}
+
+step push_b {
+    bus_addr = $0100 + reg_sp;
+    mem_write();
+    reg_sp = (reg_sp - 1) & 255;
+}
+
+step pop_b {
+    reg_sp = (reg_sp + 1) & 255;
+    bus_addr = $0100 + reg_sp;
+    mem_read();
+}
+
+step push_w {
+    w:saved_w = bus_val16;
+    bus_val = (saved_w >> 8) & 255;
+    push_b();
+    bus_val = saved_w & 255;
+    push_b();
+}
+
+step pop_w {
+    pop_b();
+    w:pop_lo = bus_val;
+    pop_b();
+    w:pop_hi = bus_val;
+    bus_val16 = pop_lo | (pop_hi << 8);
+}
+
+// -----------------------------------------------------------------------------
+// Machine Reset and Initialization
+// -----------------------------------------------------------------------------
+step init_machine {
+    reg_a = 0;
+    reg_x = 0;
+    reg_y = 0;
+    reg_sp = $FD;
+    reg_p = $24; // Unused (bit 5) + Interrupt Disable (bit 2)
+    halted = 0;
+    exit_code = 0;
+    step_count = 0;
+    cycle_count = 0;
+    max_steps = 10000;
+
+    rx_head = 0;
+    rx_tail = 0;
+    rx_count = 0;
+    tx_head = 0;
+    tx_tail = 0;
+    tx_staged_count = 0;
+
+    // Read reset vector at $FFFC
+    bus_addr = $FFFC;
+    mem_read_w();
+    reg_pc = bus_val16;
+    if (reg_pc == 0 || reg_pc == $FFFF) {
+        reg_pc = $0400;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Core Hypervisor Instruction Step
+// -----------------------------------------------------------------------------
+step cpu_step {
+    if (halted != 0) {
+        return;
+    }
+
+    bus_addr = reg_pc;
+    mem_read();
+    cur_op = bus_val;
+    reg_pc++;
+    step_count++;
+    cycle_count = cycle_count + 2;
+
+    // NOP ($EA)
+    if (cur_op == $EA) {
+        return;
+    }
+
+    // BRK ($00) or STP ($DB)
+    if (cur_op == $00 || cur_op == $DB) {
+        halted = 1;
+        return;
+    }
+
+    // CLC ($18) / SEC ($38) / CLI ($58) / SEI ($78) / CLD ($D8) / SED ($F8) / CLV ($B8)
+    if (cur_op == $18) { reg_p = reg_p & 254; return; }
+    if (cur_op == $38) { reg_p = reg_p | 1;   return; }
+    if (cur_op == $58) { reg_p = reg_p & 251; return; }
+    if (cur_op == $78) { reg_p = reg_p | 4;   return; }
+    if (cur_op == $D8) { reg_p = reg_p & 247; return; }
+    if (cur_op == $F8) { reg_p = reg_p | 8;   return; }
+    if (cur_op == $B8) { reg_p = reg_p & 191; return; }
+
+    // Register Transfers
+    if (cur_op == $AA) { reg_x = reg_a; temp_b = reg_x; set_nz(); return; } // TAX
+    if (cur_op == $8A) { reg_a = reg_x; temp_b = reg_a; set_nz(); return; } // TXA
+    if (cur_op == $A8) { reg_y = reg_a; temp_b = reg_y; set_nz(); return; } // TAY
+    if (cur_op == $98) { reg_a = reg_y; temp_b = reg_a; set_nz(); return; } // TYA
+    if (cur_op == $BA) { reg_x = reg_sp; temp_b = reg_x; set_nz(); return; } // TSX
+    if (cur_op == $9A) { reg_sp = reg_x; return; }                          // TXS
+
+    // Stack Operations
+    if (cur_op == $48) { bus_val = reg_a; push_b(); return; }                 // PHA
+    if (cur_op == $68) { pop_b(); reg_a = bus_val; temp_b = reg_a; set_nz(); return; } // PLA
+    if (cur_op == $08) { bus_val = reg_p | $30; push_b(); return; }           // PHP
+    if (cur_op == $28) { pop_b(); reg_p = bus_val | $20; return; }            // PLP
+    if (cur_op == $DA) { bus_val = reg_x; push_b(); return; }                 // PHX (65C02)
+    if (cur_op == $FA) { pop_b(); reg_x = bus_val; temp_b = reg_x; set_nz(); return; } // PLX (65C02)
+    if (cur_op == $5A) { bus_val = reg_y; push_b(); return; }                 // PHY (65C02)
+    if (cur_op == $7A) { pop_b(); reg_y = bus_val; temp_b = reg_y; set_nz(); return; } // PLY (65C02)
+
+    // INX ($E8) / DEX ($CA) / INY ($C8) / DEY ($88)
+    if (cur_op == $E8) { reg_x = (reg_x + 1) & 255; temp_b = reg_x; set_nz(); return; }
+    if (cur_op == $CA) { reg_x = (reg_x - 1) & 255; temp_b = reg_x; set_nz(); return; }
+    if (cur_op == $C8) { reg_y = (reg_y + 1) & 255; temp_b = reg_y; set_nz(); return; }
+    if (cur_op == $88) { reg_y = (reg_y - 1) & 255; temp_b = reg_y; set_nz(); return; }
+
+    // Immediate Loads: LDA # ($A9), LDX # ($A2), LDY # ($A0)
+    if (cur_op == $A9) { bus_addr = reg_pc; mem_read(); reg_pc++; reg_a = bus_val; temp_b = reg_a; set_nz(); return; }
+    if (cur_op == $A2) { bus_addr = reg_pc; mem_read(); reg_pc++; reg_x = bus_val; temp_b = reg_x; set_nz(); return; }
+    if (cur_op == $A0) { bus_addr = reg_pc; mem_read(); reg_pc++; reg_y = bus_val; temp_b = reg_y; set_nz(); return; }
+
+    // Immediate Compares: CMP # ($C9), CPX # ($E0), CPY # ($C0)
+    if (cur_op == $C9) {
+        bus_addr = reg_pc; mem_read(); reg_pc++; op_val = bus_val;
+        if (reg_a >= op_val) { reg_p = reg_p | 1; } else { reg_p = reg_p & 254; }
+        temp_b = (reg_a - op_val) & 255; set_nz();
+        return;
+    }
+    if (cur_op == $E0) {
+        bus_addr = reg_pc; mem_read(); reg_pc++; op_val = bus_val;
+        if (reg_x >= op_val) { reg_p = reg_p | 1; } else { reg_p = reg_p & 254; }
+        temp_b = (reg_x - op_val) & 255; set_nz();
+        return;
+    }
+    if (cur_op == $C0) {
+        bus_addr = reg_pc; mem_read(); reg_pc++; op_val = bus_val;
+        if (reg_y >= op_val) { reg_p = reg_p | 1; } else { reg_p = reg_p & 254; }
+        temp_b = (reg_y - op_val) & 255; set_nz();
+        return;
+    }
+
+    // Immediate ALU: ADC # ($69), SBC # ($E9), AND # ($29), ORA # ($09), EOR # ($49)
+    if (cur_op == $69) {
+        bus_addr = reg_pc; mem_read(); reg_pc++; op_val = bus_val;
+        temp_w = reg_a + op_val + (reg_p & 1);
+        if (temp_w > 255) { reg_p = reg_p | 1; } else { reg_p = reg_p & 254; }
+        reg_a = temp_w & 255;
+        temp_b = reg_a; set_nz();
+        return;
+    }
+    if (cur_op == $E9) {
+        bus_addr = reg_pc; mem_read(); reg_pc++; op_val = bus_val;
+        w:borrow = 0;
+        if ((reg_p & 1) == 0) { borrow = 1; }
+        temp_w = reg_a - op_val - borrow;
+        if (temp_w < 256) { reg_p = reg_p | 1; } else { reg_p = reg_p & 254; }
+        reg_a = temp_w & 255;
+        temp_b = reg_a; set_nz();
+        return;
+    }
+    // Zero Page ALU (gauntlet coverage: the CxC-C compiler emits these for var-var arithmetic)
+    if (cur_op == $64) { bus_addr = reg_pc; mem_read(); reg_pc++; bus_addr = bus_val; bus_val = 0; mem_write(); return; } // STZ zp
+    if (cur_op == $65) {
+        bus_addr = reg_pc; mem_read(); reg_pc++; eff_addr = bus_val;
+        bus_addr = eff_addr; mem_read(); op_val = bus_val;
+        temp_w = reg_a + op_val + (reg_p & 1);
+        if (temp_w > 255) { reg_p = reg_p | 1; } else { reg_p = reg_p & 254; }
+        reg_a = temp_w & 255;
+        temp_b = reg_a; set_nz();
+        return;
+    }
+    if (cur_op == $E5) {
+        bus_addr = reg_pc; mem_read(); reg_pc++; eff_addr = bus_val;
+        bus_addr = eff_addr; mem_read(); op_val = bus_val;
+        w:borrow = 0;
+        if ((reg_p & 1) == 0) { borrow = 1; }
+        temp_w = reg_a - op_val - borrow;
+        if (temp_w < 256) { reg_p = reg_p | 1; } else { reg_p = reg_p & 254; }
+        reg_a = temp_w & 255;
+        temp_b = reg_a; set_nz();
+        return;
+    }
+    if (cur_op == $29) { bus_addr = reg_pc; mem_read(); reg_pc++; reg_a = reg_a & bus_val; temp_b = reg_a; set_nz(); return; }
+    if (cur_op == $09) { bus_addr = reg_pc; mem_read(); reg_pc++; reg_a = reg_a | bus_val; temp_b = reg_a; set_nz(); return; }
+    if (cur_op == $49) { bus_addr = reg_pc; mem_read(); reg_pc++; reg_a = reg_a ^ bus_val; temp_b = reg_a; set_nz(); return; }
+
+    // Absolute Stores: STA ($8D), STX ($8E), STY ($8C), STZ ($9C)
+    if (cur_op == $8D) { bus_addr = reg_pc; mem_read_w(); reg_pc = reg_pc + 2; bus_addr = bus_val16; bus_val = reg_a; mem_write(); return; }
+    if (cur_op == $8E) { bus_addr = reg_pc; mem_read_w(); reg_pc = reg_pc + 2; bus_addr = bus_val16; bus_val = reg_x; mem_write(); return; }
+    if (cur_op == $8C) { bus_addr = reg_pc; mem_read_w(); reg_pc = reg_pc + 2; bus_addr = bus_val16; bus_val = reg_y; mem_write(); return; }
+    if (cur_op == $9C) { bus_addr = reg_pc; mem_read_w(); reg_pc = reg_pc + 2; bus_addr = bus_val16; bus_val = 0; mem_write(); return; }
+
+    // Absolute Loads: LDA ($AD), LDX ($AE), LDY ($AC)
+    if (cur_op == $AD) { bus_addr = reg_pc; mem_read_w(); reg_pc = reg_pc + 2; bus_addr = bus_val16; mem_read(); reg_a = bus_val; temp_b = reg_a; set_nz(); return; }
+    if (cur_op == $AE) { bus_addr = reg_pc; mem_read_w(); reg_pc = reg_pc + 2; bus_addr = bus_val16; mem_read(); reg_x = bus_val; temp_b = reg_x; set_nz(); return; }
+    if (cur_op == $AC) { bus_addr = reg_pc; mem_read_w(); reg_pc = reg_pc + 2; bus_addr = bus_val16; mem_read(); reg_y = bus_val; temp_b = reg_y; set_nz(); return; }
+
+    // Absolute Indexed Loads: LDA abs,X ($BD), LDA abs,Y ($B9)
+    if (cur_op == $BD) { bus_addr = reg_pc; mem_read_w(); reg_pc = reg_pc + 2; bus_addr = bus_val16 + reg_x; mem_read(); reg_a = bus_val; temp_b = reg_a; set_nz(); return; }
+    if (cur_op == $B9) { bus_addr = reg_pc; mem_read_w(); reg_pc = reg_pc + 2; bus_addr = bus_val16 + reg_y; mem_read(); reg_a = bus_val; temp_b = reg_a; set_nz(); return; }
+
+    // Absolute Indexed Stores: STA abs,X ($9D), STA abs,Y ($99)
+    if (cur_op == $9D) { bus_addr = reg_pc; mem_read_w(); reg_pc = reg_pc + 2; bus_addr = bus_val16 + reg_x; bus_val = reg_a; mem_write(); return; }
+    if (cur_op == $99) { bus_addr = reg_pc; mem_read_w(); reg_pc = reg_pc + 2; bus_addr = bus_val16 + reg_y; bus_val = reg_a; mem_write(); return; }
+
+    // Zero Page Loads & Stores: LDA ($A5), STA ($85), LDX ($A6), STX ($86), LDY ($A4), STY ($84)
+    if (cur_op == $A5) { bus_addr = reg_pc; mem_read(); reg_pc++; bus_addr = bus_val; mem_read(); reg_a = bus_val; temp_b = reg_a; set_nz(); return; }
+    if (cur_op == $85) { bus_addr = reg_pc; mem_read(); reg_pc++; bus_addr = bus_val; bus_val = reg_a; mem_write(); return; }
+    if (cur_op == $A6) { bus_addr = reg_pc; mem_read(); reg_pc++; bus_addr = bus_val; mem_read(); reg_x = bus_val; temp_b = reg_x; set_nz(); return; }
+    if (cur_op == $86) { bus_addr = reg_pc; mem_read(); reg_pc++; bus_addr = bus_val; bus_val = reg_x; mem_write(); return; }
+    if (cur_op == $A4) { bus_addr = reg_pc; mem_read(); reg_pc++; bus_addr = bus_val; mem_read(); reg_y = bus_val; temp_b = reg_y; set_nz(); return; }
+    if (cur_op == $84) { bus_addr = reg_pc; mem_read(); reg_pc++; bus_addr = bus_val; bus_val = reg_y; mem_write(); return; }
+
+    // Jumps & Subroutines: JMP abs ($4C), JSR ($20), RTS ($60)
+    if (cur_op == $4C) {
+        bus_addr = reg_pc; mem_read_w();
+        reg_pc = bus_val16;
+        return;
+    }
+    if (cur_op == $20) {
+        bus_addr = reg_pc; mem_read_w();
+        eff_addr = bus_val16;
+        bus_val16 = reg_pc + 1;
+        push_w();
+        reg_pc = eff_addr;
+        return;
+    }
+    if (cur_op == $60) {
+        pop_w();
+        reg_pc = bus_val16 + 1;
+        return;
+    }
+
+    // Relative Branches: BNE ($D0), BEQ ($F0), BCC ($90), BCS ($B0), BPL ($10), BMI ($30), BRA ($80)
+    if (cur_op == $D0 || cur_op == $F0 || cur_op == $90 || cur_op == $B0 || cur_op == $10 || cur_op == $30 || cur_op == $80) {
+        bus_addr = reg_pc; mem_read(); reg_pc++;
+        branch_rel = bus_val;
+        branch_taken = 0;
+        if (cur_op == $D0 && (reg_p & 2) == 0) { branch_taken = 1; }
+        if (cur_op == $F0 && (reg_p & 2) != 0) { branch_taken = 1; }
+        if (cur_op == $90 && (reg_p & 1) == 0) { branch_taken = 1; }
+        if (cur_op == $B0 && (reg_p & 1) != 0) { branch_taken = 1; }
+        if (cur_op == $10 && (reg_p & 128) == 0) { branch_taken = 1; }
+        if (cur_op == $30 && (reg_p & 128) != 0) { branch_taken = 1; }
+        if (cur_op == $80) { branch_taken = 1; } // 65C02 BRA
+
+        if (branch_taken != 0) {
+            if (branch_rel >= 128) {
+                reg_pc = reg_pc - (256 - branch_rel);
+            } else {
+                reg_pc = reg_pc + branch_rel;
+            }
+            cycle_count++;
+        }
+        return;
+    }
+
+    // Inc/Dec Memory: INC abs ($EE), DEC abs ($CE), INC zp ($E6), DEC zp ($C6)
+    if (cur_op == $EE) {
+        bus_addr = reg_pc; mem_read_w(); reg_pc = reg_pc + 2; eff_addr = bus_val16;
+        bus_addr = eff_addr; mem_read();
+        bus_val = (bus_val + 1) & 255; temp_b = bus_val;
+        mem_write(); set_nz();
+        return;
+    }
+    if (cur_op == $CE) {
+        bus_addr = reg_pc; mem_read_w(); reg_pc = reg_pc + 2; eff_addr = bus_val16;
+        bus_addr = eff_addr; mem_read();
+        bus_val = (bus_val - 1) & 255; temp_b = bus_val;
+        mem_write(); set_nz();
+        return;
+    }
+    if (cur_op == $E6) {
+        bus_addr = reg_pc; mem_read(); reg_pc++; eff_addr = bus_val;
+        bus_addr = eff_addr; mem_read();
+        bus_val = (bus_val + 1) & 255; temp_b = bus_val;
+        mem_write(); set_nz();
+        return;
+    }
+    if (cur_op == $C6) {
+        bus_addr = reg_pc; mem_read(); reg_pc++; eff_addr = bus_val;
+        bus_addr = eff_addr; mem_read();
+        bus_val = (bus_val - 1) & 255; temp_b = bus_val;
+        mem_write(); set_nz();
+        return;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Machine Execution Loop
+// -----------------------------------------------------------------------------
+step run_machine {
+    init_machine();
+
+    while (halted == 0 && step_count < max_steps) {
+        cpu_step();
+    }
+
+    println();
+    print("-----------------------------------------------------------------\n");
+    print("  [CxCMachine] Execution Complete.\n");
+    print("  * Instructions Executed : "); print(step_count); println();
+    print("  * Virtual Cycles        : "); print(cycle_count); println();
+    print("  * Final PC              : $"); prword(reg_pc); println();
+    print("  * Registers             : A=$"); prbyte(reg_a);
+    print(" X=$"); prbyte(reg_x);
+    print(" Y=$"); prbyte(reg_y);
+    print(" SP=$"); prbyte(reg_sp);
+    print(" P=$"); prbyte(reg_p); println();
+    print("-----------------------------------------------------------------\n");
+}
+
+// -----------------------------------------------------------------------------
+// Built-in Self-Test Program Loader
+// -----------------------------------------------------------------------------
+step load_selftest {
+    // 6502 Machine Code Payload at $0400:
+    // $0400: A9 01     LDA #$01       ; DIR_WRITE = 1
+    // $0402: 85 10     STA $10        ; IO_DIR ($0010)
+    // $0404: A9 20     LDA #$20       ; Source lo = $20 ($0420)
+    // $0406: 85 11     STA $11        ; IO_SRC lo ($0011)
+    // $0408: A9 04     LDA #$04       ; Source hi = $04
+    // $040A: 85 12     STA $12        ; IO_SRC hi ($0012)
+    // $040C: A9 21     LDA #33        ; Length lo = 33 ($21)
+    // $040E: 85 13     STA $13        ; IO_LEN lo ($0013)
+    // $0410: A9 00     LDA #$00       ; Length hi = 0
+    // $0412: 85 14     STA $14        ; IO_LEN hi ($0014)
+    // $0414: A9 04     LDA #$04       ; CMD_COMMIT = 4
+    // $0416: 85 15     STA $15        ; IO_CMD -> Triggers DMA commit to console!
+    // $0418: A9 05     LDA #$05       ; CMD_HALT = 5
+    // $041A: 85 15     STA $15        ; IO_CMD -> Halts machine!
+    // $041C: DB        STP            ; 65C02 Stop
+
+    bus_addr = $0400; bus_val = $A9; mem_write();
+    bus_addr = $0401; bus_val = $01; mem_write();
+    bus_addr = $0402; bus_val = $85; mem_write();
+    bus_addr = $0403; bus_val = $10; mem_write();
+    bus_addr = $0404; bus_val = $A9; mem_write();
+    bus_addr = $0405; bus_val = $20; mem_write();
+    bus_addr = $0406; bus_val = $85; mem_write();
+    bus_addr = $0407; bus_val = $11; mem_write();
+    bus_addr = $0408; bus_val = $A9; mem_write();
+    bus_addr = $0409; bus_val = $04; mem_write();
+    bus_addr = $040A; bus_val = $85; mem_write();
+    bus_addr = $040B; bus_val = $12; mem_write();
+    bus_addr = $040C; bus_val = $A9; mem_write();
+    bus_addr = $040D; bus_val = $21; mem_write();
+    bus_addr = $040E; bus_val = $85; mem_write();
+    bus_addr = $040F; bus_val = $13; mem_write();
+    bus_addr = $0410; bus_val = $A9; mem_write();
+    bus_addr = $0411; bus_val = $00; mem_write();
+    bus_addr = $0412; bus_val = $85; mem_write();
+    bus_addr = $0413; bus_val = $14; mem_write();
+    bus_addr = $0414; bus_val = $A9; mem_write();
+    bus_addr = $0415; bus_val = $04; mem_write();
+    bus_addr = $0416; bus_val = $85; mem_write();
+    bus_addr = $0417; bus_val = $15; mem_write();
+    bus_addr = $0418; bus_val = $A9; mem_write();
+    bus_addr = $0419; bus_val = $05; mem_write();
+    bus_addr = $041A; bus_val = $85; mem_write();
+    bus_addr = $041B; bus_val = $15; mem_write();
+    bus_addr = $041C; bus_val = $DB; mem_write();
+
+    // Message payload at $0420..
+    // "Hello from CxCMachine (W65C02S)!\n" (33 bytes)
+    w:msg_addr = $0420;
+    bus_addr = msg_addr + 0;  bus_val = 72;  mem_write(); // H
+    bus_addr = msg_addr + 1;  bus_val = 101; mem_write(); // e
+    bus_addr = msg_addr + 2;  bus_val = 108; mem_write(); // l
+    bus_addr = msg_addr + 3;  bus_val = 108; mem_write(); // l
+    bus_addr = msg_addr + 4;  bus_val = 111; mem_write(); // o
+    bus_addr = msg_addr + 5;  bus_val = 32;  mem_write(); //  
+    bus_addr = msg_addr + 6;  bus_val = 102; mem_write(); // f
+    bus_addr = msg_addr + 7;  bus_val = 114; mem_write(); // r
+    bus_addr = msg_addr + 8;  bus_val = 111; mem_write(); // o
+    bus_addr = msg_addr + 9;  bus_val = 109; mem_write(); // m
+    bus_addr = msg_addr + 10; bus_val = 32;  mem_write(); //  
+    bus_addr = msg_addr + 11; bus_val = 67;  mem_write(); // C
+    bus_addr = msg_addr + 12; bus_val = 120; mem_write(); // x
+    bus_addr = msg_addr + 13; bus_val = 67;  mem_write(); // C
+    bus_addr = msg_addr + 14; bus_val = 77;  mem_write(); // M
+    bus_addr = msg_addr + 15; bus_val = 97;  mem_write(); // a
+    bus_addr = msg_addr + 16; bus_val = 99;  mem_write(); // c
+    bus_addr = msg_addr + 17; bus_val = 104; mem_write(); // h
+    bus_addr = msg_addr + 18; bus_val = 105; mem_write(); // i
+    bus_addr = msg_addr + 19; bus_val = 110; mem_write(); // n
+    bus_addr = msg_addr + 20; bus_val = 101; mem_write(); // e
+    bus_addr = msg_addr + 21; bus_val = 32;  mem_write(); //  
+    bus_addr = msg_addr + 22; bus_val = 40;  mem_write(); // (
+    bus_addr = msg_addr + 23; bus_val = 87;  mem_write(); // W
+    bus_addr = msg_addr + 24; bus_val = 54;  mem_write(); // 6
+    bus_addr = msg_addr + 25; bus_val = 53;  mem_write(); // 5
+    bus_addr = msg_addr + 26; bus_val = 67;  mem_write(); // C
+    bus_addr = msg_addr + 27; bus_val = 48;  mem_write(); // 0
+    bus_addr = msg_addr + 28; bus_val = 50;  mem_write(); // 2
+    bus_addr = msg_addr + 29; bus_val = 83;  mem_write(); // S
+    bus_addr = msg_addr + 30; bus_val = 41;  mem_write(); // )
+    bus_addr = msg_addr + 31; bus_val = 33;  mem_write(); // !
+    bus_addr = msg_addr + 32; bus_val = 10;  mem_write(); // \n
+
+    // Set Reset Vector ($FFFC..$FFFD) -> $0400
+    bus_addr = $FFFC; bus_val = $00; mem_write();
+    bus_addr = $FFFD; bus_val = $04; mem_write();
+}
+
+export step run {
+    init_machine();
+
+    println();
+    print("=================================================================\n");
+    print("      CxCMachine v2.11.1 -- W65C02S Headless Virtual Machine     \n");
+    print("      51.5KB RAM | 7-Byte ZP MMIO Control Block | 12KB ROM       \n");
+    print("=================================================================\n");
+
+    load_selftest();
+    run_machine();
+
+    return 0;
+}

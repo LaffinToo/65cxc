@@ -1,0 +1,226 @@
+module Strings;
+
+export func strlen(str) {
+    w:len = 0;
+    while (*b:(str + len) != 0) {
+        len++;
+    }
+    return len;
+}
+
+export func strcmp(s1, s2) {
+    w:i = 0;
+    while (1) {
+        b:c1 = *b:(s1 + i);
+        b:c2 = *b:(s2 + i);
+        if (c1 != c2) {
+            return c1 - c2;
+        }
+        if (c1 == 0) {
+            return 0;
+        }
+        i++;
+    }
+    return 0;
+}
+
+export func stricmp(s1, s2) {
+    w:i = 0;
+    while (1) {
+        b:c1 = *b:(s1 + i);
+        b:c2 = *b:(s2 + i);
+        if (c1 >= 97 && c1 <= 122) {
+            c1 = c1 - 32;
+        }
+        if (c2 >= 97 && c2 <= 122) {
+            c2 = c2 - 32;
+        }
+        if (c1 != c2) {
+            return c1 - c2;
+        }
+        if (c1 == 0) {
+            return 0;
+        }
+        i++;
+    }
+    return 0;
+}
+
+export func strcpy(dst, src) {
+    w:i = 0;
+    while (1) {
+        b:c = *b:(src + i);
+        *b:(dst + i) = c;
+        if (c == 0) {
+            break;
+        }
+        i++;
+    }
+    return dst;
+}
+
+export func strcat(dst, src) {
+    w:dlen = 0;
+    while (*b:(dst + dlen) != 0) {
+        dlen++;
+    }
+    w:i = 0;
+    while (1) {
+        b:c = *b:(src + i);
+        *b:(dst + dlen + i) = c;
+        if (c == 0) {
+            break;
+        }
+        i++;
+    }
+    return dst;
+}
+
+export func strncat(dst, src, max_len) {
+    w:dlen = 0;
+    while (*b:(dst + dlen) != 0) {
+        dlen++;
+    }
+    w:i = 0;
+    while (i < max_len) {
+        b:c = *b:(src + i);
+        if (c == 0) {
+            break;
+        }
+        *b:(dst + dlen + i) = c;
+        i++;
+    }
+    *b:(dst + dlen + i) = 0;
+    return dst;
+}
+
+export func strfind(str, substr) {
+    if (*b:(substr) == 0) {
+        return 0;
+    }
+    w:i = 0;
+    while (*b:(str + i) != 0) {
+        w:j = 0;
+        w:match_found = 1;
+        while (*b:(substr + j) != 0) {
+            b:cs = *b:(str + i + j);
+            b:sub = *b:(substr + j);
+            if (cs != sub) {
+                match_found = 0;
+                break;
+            }
+            j++;
+        }
+        if (match_found == 1) {
+            return i;
+        }
+        i++;
+    }
+    return 0 - 1;
+}
+
+export func strsub(dst, src, start, len) {
+    w:i = 0;
+    while (i < len) {
+        b:c = *b:(src + start + i);
+        if (c == 0) {
+            break;
+        }
+        *b:(dst + i) = c;
+        i++;
+    }
+    *b:(dst + i) = 0;
+    return dst;
+}
+
+export func strinsert(dst, src, ins, pos) {
+    w:d = 0;
+    w:s = 0;
+    while (s < pos && *b:(src + s) != 0) {
+        *b:(dst + d) = *b:(src + s);
+        d++;
+        s++;
+    }
+    w:k = 0;
+    while (*b:(ins + k) != 0) {
+        *b:(dst + d) = *b:(ins + k);
+        d++;
+        k++;
+    }
+    while (*b:(src + s) != 0) {
+        *b:(dst + d) = *b:(src + s);
+        d++;
+        s++;
+    }
+    *b:(dst + d) = 0;
+    return dst;
+}
+
+export func strreplace(dst, src, find, rep) {
+    w:pos = strfind(src, find);
+    if (pos < 0) {
+        strcpy(dst, src);
+        return dst;
+    }
+    w:flen = strlen(find);
+    w:d = 0;
+    w:s = 0;
+    while (s < pos) {
+        *b:(dst + d) = *b:(src + s);
+        d++;
+        s++;
+    }
+    w:r = 0;
+    while (*b:(rep + r) != 0) {
+        *b:(dst + d) = *b:(rep + r);
+        d++;
+        r++;
+    }
+    s = s + flen;
+    while (*b:(src + s) != 0) {
+        *b:(dst + d) = *b:(src + s);
+        d++;
+        s++;
+    }
+    *b:(dst + d) = 0;
+    return dst;
+}
+
+export func strltrim(str) {
+    w:start = 0;
+    while (*b:(str + start) == 32 || *b:(str + start) == 9 || *b:(str + start) == 10 || *b:(str + start) == 13) {
+        start++;
+    }
+    if (start > 0) {
+        w:i = 0;
+        while (1) {
+            b:c = *b:(str + start + i);
+            *b:(str + i) = c;
+            if (c == 0) {
+                break;
+            }
+            i++;
+        }
+    }
+    return str;
+}
+
+export func strrtrim(str) {
+    w:len = strlen(str);
+    while (len > 0) {
+        b:c = *b:(str + len - 1);
+        if (c == 32 || c == 9 || c == 10 || c == 13) {
+            len--;
+            *b:(str + len) = 0;
+        } else {
+            break;
+        }
+    }
+    return str;
+}
+
+export func strlrtrim(str) {
+    strltrim(str);
+    strrtrim(str);
+    return str;
+}

@@ -1,0 +1,32 @@
+// =============================================================================
+// 14_cpu_registers.cxc -- 65C02 Hardware Register Mapping & Variable Heap Test
+// =============================================================================
+
+module CpuRegs;
+
+export step main {
+    // 1. Exact Variable Heap Allocation (1 byte + 2 bytes + 2 bytes = 5 bytes total)
+    *b:flag = 0x07;
+    *w:string = "HI\n";
+    *w:pair_out = 0;
+
+    // 2. Direct pointer dereference into _A + zero-overhead ROM call
+    _A = *b:string;
+    cout(_A);
+
+    string++;
+    _A = *b:string;
+    cout(_A);
+
+    // 3. Immediate char via "" into _A + ROM call
+    _A = "\n";
+    cout(_A);
+
+    // 4. Composite 16-bit register _AX (A=hi, X=lo), register transfers & inc/dec
+    _AX = 0x1234;
+    _X++;
+    _Y = _A;
+    pair_out = _AX;
+
+    return pair_out;
+}

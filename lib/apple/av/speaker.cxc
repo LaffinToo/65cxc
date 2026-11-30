@@ -1,0 +1,23 @@
+module AppleSpeaker;
+
+// Apple II Hardware Speaker Toggle Softswitch
+// Reading or writing $C030 toggles the audio speaker cone.
+export func click() {
+    b:dummy = *b:0xC030;
+}
+
+export func tone(pitch, duration) {
+    w:d = 0;
+    while (d < duration) {
+        click();
+        w:p = 0;
+        while (p < pitch) {
+            p++;
+        }
+        d++;
+    }
+}
+
+export func beep() {
+    tone(80, 200);
+}

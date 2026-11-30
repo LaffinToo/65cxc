@@ -1,0 +1,651 @@
+// =============================================================================
+// cxc-c.cxc -- Host Streaming Small-C Compiler Tool in Pure CxC
+// Specification: v2.11.0 | Machine Profile: "cxcm"
+// Compiles Small-C source code from standard input into 65C02 machine code.
+//
+// Pipeline Usage:
+//   ./cxc --run tools/cxc-c.cxc < input.c > output.bin
+// =============================================================================
+module Host_CxC_C;
+
+extern step cout:       0xFDED;
+extern step crout:      0xFD8E;
+extern step prbyte:     0xFDDA;
+extern step prword:     0xD058;
+extern step cin:      0xFD0C;
+extern step io_kbhit: 0xD004;
+
+packet CompilerState {
+    // Evaluation Scratchpad
+    w:scratch0,
+    w:scratch1,
+    w:scratch2,
+    w:scratch3,
+    w:sym_i,
+
+    // Scanner / Lexer state
+    w:src_len,
+    w:src_pos,
+    b:cur_char,
+    w:tk,
+    w:tok_val,
+    w:tok_hash,
+
+    // Code Generator state
+    w:code_len,
+    w:sym_count,
+    w:next_zp,
+    w:cur_zp,
+    w:target_zp,
+    w:patch_pos,
+    w:loop_start,
+    w:status,
+
+    // Metadata
+    w:cur_sym_idx,
+    w:cur_offset,
+    w:struct_count,
+    w:mbr_count,
+    w:src_addr,
+    w:out_addr,
+    w:inc_count,
+    b:cur_drive,
+
+    // Function parameter variables
+    b:emit_b_val,
+    w:tpl_offset,
+    w:tpl_len,
+    b:tpl_op1,
+    b:tpl_op2,
+    w:sym_h_arg,
+    w:mbr_h_arg,
+
+    // Lookup and Instruction Template Tables
+    table b op_chars[11] = [ 43, 45, 42, 47, 59, 40, 41, 123, 125, 44, 46 ],
+    table b op_tokens[11] = [ 20, 21, 22, 23, 44, 40, 41, 42, 43, 45, 46 ],
+    table w kw_hashes[10] = [ 52555, 3567, 15593, 14425, 49319, 24416, 2285, 1671, 56549, 4318 ],
+    table b rel_chars[3] = [ 61, 60, 62 ],
+    table b rel_tokens[3] = [ 24, 27, 29 ],
+    table b tpl_code[28] = [ 169, 0, 133, 0, 165, 0, 133, 0, 24, 105, 0, 133, 0, 24, 101, 0, 133, 0, 56, 233, 0, 133, 0, 56, 229, 0, 133, 0 ],
+
+    // Struct type & member metadata
+    w:struct_tags[4],
+    w:struct_sizes[4],
+    w:struct_starts[4],
+    w:struct_counts[4],
+    w:mbr_hashes[16],
+    w:mbr_offsets[16],
+    w:sym_types[16],
+    w:inc_hashes[8],
+
+    // Memory buffers
+    b:source[256],
+    b:code[256],
+    w:sym_hashes[16],
+    w:sym_addrs[16],
+    w:load_p,
+    w:i
+}
+
+// Forward declarations
+step next_char;
+step skip_whitespace;
+step next_token;
+step emit_byte;
+step emit_template2;
+step find_or_add_symbol;
+step calc_member_offset;
+step parse_expression;
+step parse_statement;
+step compile_program;
+
+// =============================================================================
+// Scanner / Lexer Implementation
+// =============================================================================
+step next_char {
+    if (src_addr != 0) {
+        cur_char = *b:(src_addr + src_pos);
+        if (cur_char != 0) {
+            src_pos++;
+        }
+    } else {
+        if (src_pos < src_len) {
+            cur_char = source[src_pos];
+            src_pos++;
+        } else {
+            cur_char = 0;
+        }
+    }
+}
+
+step skip_whitespace {
+    while (cur_char == 32 || cur_char == 9 || cur_char == 10 || cur_char == 13) {
+        next_char();
+    }
+}
+
+step next_token {
+    skip_whitespace();
+
+    if (cur_char == 0) {
+        tk = 0;
+        return;
+    }
+
+    // Numbers: '0'..'9' (ASCII 48..57)
+    if (cur_char >= 48 && cur_char <= 57) {
+        tok_val = 0;
+        while (cur_char >= 48 && cur_char <= 57) {
+            tok_val = (tok_val * 10) + (cur_char - 48);
+            next_char();
+        }
+        tk = 1; // TOK_NUM
+        return;
+    }
+
+    // Identifiers and Keywords: 'a'..'z', 'A'..'Z', '_'
+    if ((cur_char >= 97 && cur_char <= 122) || (cur_char >= 65 && cur_char <= 90) || cur_char == 95) {
+        tok_hash = 0;
+        while ((cur_char >= 97 && cur_char <= 122) || (cur_char >= 65 && cur_char <= 90) || (cur_char >= 48 && cur_char <= 57) || cur_char == 95) {
+            tok_hash = ((tok_hash * 33) + cur_char) & 65535;
+            next_char();
+        }
+
+        // Match Keywords by precomputed 16-bit hash table
+        scratch0 = 0;
+        while (scratch0 < 10) {
+            if (tok_hash == kw_hashes[scratch0]) {
+                tk = scratch0 + 3;
+                return;
+            }
+            scratch0++;
+        }
+
+        tk = 2; // TOK_IDENT
+        return;
+    }
+
+    // Single Character Operators via table lookup (including dot '.')
+    scratch0 = 0;
+    while (scratch0 < 11) {
+        if (cur_char == op_chars[scratch0]) {
+            tk = op_tokens[scratch0];
+            next_char();
+            return;
+        }
+        scratch0++;
+    }
+
+    // Assignment and Relational Operators: '=', '==', '<', '<=', '>', '>='
+    scratch0 = 0;
+    while (scratch0 < 3) {
+        if (cur_char == rel_chars[scratch0]) {
+            tk = rel_tokens[scratch0];
+            next_char();
+            if (cur_char == 61) {
+                next_char();
+                tk = tk + 1;
+            }
+            return;
+        }
+        scratch0++;
+    }
+
+    // Preprocessor directive: '#'
+    if (cur_char == 35) {
+        next_char();
+        skip_whitespace();
+        tok_hash = 0;
+        while ((cur_char >= 97 && cur_char <= 122) || (cur_char >= 65 && cur_char <= 90)) {
+            tok_hash = ((tok_hash * 33) + cur_char) & 65535;
+            next_char();
+        }
+        if (tok_hash == 4644) {
+            tk = 50; // TOK_INCLUDE
+            return;
+        }
+        while (cur_char != 10 && cur_char != 13 && cur_char != 0) {
+            next_char();
+        }
+        skip_whitespace();
+        next_token();
+        return;
+    }
+
+    // Skip any unhandled character
+    next_char();
+    tk = 0;
+}
+
+// =============================================================================
+// Code Emitter & Symbol Table
+// =============================================================================
+step emit_byte {
+    if (out_addr != 0) {
+        *b:(out_addr + code_len) = emit_b_val;
+    }
+    if (code_len < 256) {
+        code[code_len] = emit_b_val;
+    }
+    code_len++;
+}
+
+step emit_template2 {
+    scratch0 = 0;
+    while (scratch0 < tpl_len) {
+        scratch1 = tpl_code[tpl_offset + scratch0];
+        if (scratch0 == (tpl_len - 3)) {
+            scratch1 = tpl_op1;
+        } else {
+            if (scratch0 == (tpl_len - 1)) {
+                scratch1 = tpl_op2;
+            }
+        }
+        emit_b_val = scratch1;
+        emit_byte();
+        scratch0++;
+    }
+}
+
+step find_or_add_symbol {
+    cur_zp = 0;
+    cur_sym_idx = 0;
+    sym_i = 0;
+    while (sym_i < sym_count) {
+        if (sym_hashes[sym_i] == sym_h_arg) {
+            cur_zp = sym_addrs[sym_i];
+            cur_sym_idx = sym_i;
+            return;
+        }
+        sym_i++;
+    }
+
+    // Add new symbol
+    sym_hashes[sym_count] = sym_h_arg;
+    sym_addrs[sym_count]  = next_zp;
+    sym_types[sym_count]  = 0;
+    cur_zp = next_zp;
+    cur_sym_idx = sym_count;
+    sym_count++;
+    next_zp = next_zp + 2;
+}
+
+step calc_member_offset {
+    cur_offset = 0;
+    scratch2 = sym_types[cur_sym_idx];
+    if (scratch2 > 0) {
+        scratch2 = scratch2 - 1;
+        scratch3 = struct_starts[scratch2];
+        scratch0 = scratch3 + struct_counts[scratch2];
+        while (scratch3 < scratch0) {
+            if (mbr_hashes[scratch3] == mbr_h_arg) {
+                cur_offset = mbr_offsets[scratch3];
+                return;
+            }
+            scratch3++;
+        }
+    }
+}
+
+// =============================================================================
+// Parser Implementation
+// =============================================================================
+step parse_expression {
+    // Parse LHS: Number or Variable (with optional struct member access)
+    if (tk == 1) { // TOK_NUM
+        // LDA #imm, STA target_zp
+        tpl_offset = 0;
+        tpl_len    = 4;
+        tpl_op1    = tok_val;
+        tpl_op2    = target_zp;
+        emit_template2();
+        next_token();
+    } else {
+        if (tk == 2) { // TOK_IDENT
+            sym_h_arg = tok_hash;
+            find_or_add_symbol();
+            scratch1 = cur_zp;
+            next_token();
+            if (tk == 46) { // '.' member access
+                next_token();
+                if (tk == 2) {
+                    mbr_h_arg = tok_hash;
+                    calc_member_offset();
+                    scratch1 = scratch1 + cur_offset;
+                    next_token();
+                }
+            }
+            // LDA src, STA target_zp
+            tpl_offset = 4;
+            tpl_len    = 4;
+            tpl_op1    = scratch1;
+            tpl_op2    = target_zp;
+            emit_template2();
+        }
+    }
+
+    // Binary Operator: '+' or '-'
+    if (tk == 20) { // '+'
+        next_token();
+        if (tk == 1) { // imm
+            // CLC, ADC #imm, STA target_zp
+            tpl_offset = 8;
+            tpl_len    = 5;
+            tpl_op1    = tok_val;
+            tpl_op2    = target_zp;
+            emit_template2();
+            next_token();
+        } else {
+            if (tk == 2) { // var
+                sym_h_arg = tok_hash;
+                find_or_add_symbol();
+                scratch1 = cur_zp;
+                next_token();
+                if (tk == 46) { // '.' member access
+                    next_token();
+                    if (tk == 2) {
+                        mbr_h_arg = tok_hash;
+                        calc_member_offset();
+                        scratch1 = scratch1 + cur_offset;
+                        next_token();
+                    }
+                }
+                // CLC, ADC src, STA target_zp
+                tpl_offset = 13;
+                tpl_len    = 5;
+                tpl_op1    = scratch1;
+                tpl_op2    = target_zp;
+                emit_template2();
+            }
+        }
+    } else {
+        if (tk == 21) { // '-'
+            next_token();
+            if (tk == 1) { // imm
+                // SEC, SBC #imm, STA target_zp
+                tpl_offset = 18;
+                tpl_len    = 5;
+                tpl_op1    = tok_val;
+                tpl_op2    = target_zp;
+                emit_template2();
+                next_token();
+            } else {
+                if (tk == 2) { // var
+                    sym_h_arg = tok_hash;
+                    find_or_add_symbol();
+                    scratch1 = cur_zp;
+                    next_token();
+                    if (tk == 46) { // '.' member access
+                        next_token();
+                        if (tk == 2) {
+                            mbr_h_arg = tok_hash;
+                            calc_member_offset();
+                            scratch1 = scratch1 + cur_offset;
+                            next_token();
+                        }
+                    }
+                    // SEC, SBC src, STA target_zp
+                    tpl_offset = 23;
+                    tpl_len    = 5;
+                    tpl_op1    = scratch1;
+                    tpl_op2    = target_zp;
+                    emit_template2();
+                }
+            }
+        }
+    }
+}
+
+step parse_statement {
+    // 1. Struct Definition or Struct Variable Declaration:
+    if (tk == 11) { // 'struct'
+        next_token();
+        if (tk == 2) { // tag identifier
+            scratch1 = tok_hash;
+            next_token();
+            if (tk == 42) { // '{' -> struct definition
+                next_token();
+                scratch0 = struct_count;
+                struct_tags[scratch0] = scratch1;
+                struct_starts[scratch0] = mbr_count;
+                scratch2 = 0; // offset accumulator (0, 2, 4...)
+                scratch3 = 0; // member count
+                while (tk != 43 && tk != 0) { // '}'
+                    if (tk == 3) { // 'int'
+                        next_token();
+                        if (tk == 2) { // member name
+                            mbr_hashes[mbr_count] = tok_hash;
+                            mbr_offsets[mbr_count] = scratch2;
+                            mbr_count++;
+                            scratch3++;
+                            scratch2 = scratch2 + 2;
+                            next_token();
+                            if (tk == 44) { next_token(); } // ';'
+                        }
+                    } else {
+                        next_token();
+                    }
+                }
+                if (tk == 43) { next_token(); } // '}'
+                if (tk == 44) { next_token(); } // ';'
+                struct_sizes[struct_count] = scratch2;
+                struct_counts[struct_count] = scratch3;
+                struct_count++;
+                return;
+            } else {
+                if (tk == 2) { // struct Tag var;
+                    scratch0 = 0;
+                    scratch2 = 0; // struct index + 1
+                    while (scratch0 < struct_count) {
+                        if (struct_tags[scratch0] == scratch1) {
+                            scratch2 = scratch0 + 1;
+                            scratch0 = struct_count;
+                        } else {
+                            scratch0++;
+                        }
+                    }
+                    sym_h_arg = tok_hash;
+                    find_or_add_symbol();
+                    if (scratch2 > 0) {
+                        sym_types[cur_sym_idx] = scratch2;
+                        scratch0 = scratch2 - 1;
+                        if (struct_sizes[scratch0] > 2) {
+                            next_zp = next_zp + struct_sizes[scratch0] - 2;
+                        }
+                    }
+                    target_zp = cur_zp;
+                    next_token();
+                    if (tk == 44) { next_token(); } // ';'
+                    return;
+                }
+            }
+        }
+        return;
+    }
+
+    // 2. Variable or Function Declaration: "int a = 10;" OR "int main() { ... }"
+    if (tk == 3) { // 'int'
+        next_token();
+        if (tk == 2) { // identifier
+            scratch1 = tok_hash;
+            next_token();
+            if (tk == 40) { // '(' -> function definition: int main() { ... }
+                next_token();
+                while (tk != 41 && tk != 0) { // ')'
+                    next_token();
+                }
+                if (tk == 41) { next_token(); } // skip ')'
+                if (tk == 44) { // ';' -> Function prototype
+                    next_token();
+                    return;
+                }
+                parse_statement(); // parse body
+                return;
+            }
+            sym_h_arg = scratch1;
+            find_or_add_symbol();
+            target_zp = cur_zp;
+            if (tk == 24) { // '='
+                next_token();
+                parse_expression();
+            }
+            if (tk == 44) { next_token(); } // ';'
+            return;
+        }
+    }
+
+    // 3. Assignment Statement: "a = 5;" or "a.x = 5;"
+    if (tk == 2) { // Identifier
+        sym_h_arg = tok_hash;
+        find_or_add_symbol();
+        target_zp = cur_zp;
+        next_token();
+        if (tk == 46) { // '.' member access
+            next_token();
+            if (tk == 2) {
+                mbr_h_arg = tok_hash;
+                calc_member_offset();
+                target_zp = target_zp + cur_offset;
+                next_token();
+            }
+        }
+        if (tk == 24) { // '='
+            next_token();
+            parse_expression();
+            if (tk == 44) { next_token(); } // ';'
+            return;
+        }
+    }
+
+    // 4. Block statement: "{ ... }"
+    if (tk == 42) { // '{'
+        next_token();
+        while (tk != 43 && tk != 0) {
+            parse_statement();
+        }
+        if (tk == 43) { next_token(); }
+        return;
+    }
+
+    // 5. Return Statement: "return a;"
+    if (tk == 8) { // 'return'
+        next_token();
+        target_zp = 0; // return register in ZP $00
+        parse_expression();
+        if (tk == 44) { next_token(); } // ';'
+        // RTS ($60)
+        emit_b_val = $60;
+        emit_byte();
+        return;
+    }
+
+    // 6. While Loop: while (var < limit) { body }
+    if (tk == 6) { // 'while'
+        next_token();
+        if (tk == 40) { next_token(); } // '('
+        loop_start = code_len;
+
+        // Condition: LDA $var, CMP #limit
+        if (tk == 2) {
+            sym_h_arg = tok_hash;
+            find_or_add_symbol();
+            emit_b_val = 165; // LDA $zp (0xA5)
+            emit_byte();
+            emit_b_val = cur_zp;
+            emit_byte();
+            next_token();
+        }
+
+        if (tk == 27 || tk == 28) { // '<' or '<='
+            next_token();
+            if (tk == 1) {
+                emit_b_val = 201; // CMP #imm (0xC9)
+                emit_byte();
+                emit_b_val = tok_val;
+                emit_byte();
+                next_token();
+            }
+        }
+        if (tk == 41) { next_token(); } // ')'
+
+        // Branch out if condition fails: BCS target (0xB0)
+        emit_b_val = 176; // BCS rel (0xB0)
+        emit_byte();
+        patch_pos = code_len;
+        emit_b_val = 0; // placeholder
+        emit_byte();
+
+        parse_statement(); // body
+
+        // PORT FIX: emit BRA $80 back-edge before backpatching forward branch
+        emit_b_val = 128; // BRA $80
+        emit_byte();
+        emit_b_val = (loop_start - code_len - 1) & 255;
+        emit_byte();
+        if (out_addr != 0) {
+            *b:(out_addr + patch_pos) = (code_len - patch_pos - 1) & 255;
+        }
+        if (patch_pos < 256) {
+            code[patch_pos] = (code_len - patch_pos - 1) & 255;
+        }
+        return;
+    }
+
+    // Skip unknown token
+    next_token();
+}
+
+step compile_program {
+    src_pos   = 0;
+    code_len  = 0;
+    sym_count = 0;
+    struct_count = 0;
+    mbr_count = 0;
+    inc_count = 0;
+    cur_drive = 1;
+    next_zp   = $20; // Start at ZP $20
+
+    next_char();
+    next_token();
+
+    while (tk != 0) {
+        parse_statement();
+    }
+}
+
+// =============================================================================
+// CLI Entry Point (Host Stream Pipeline)
+// =============================================================================
+
+export step run {
+    load_p = $4000;
+
+    // Stream C source code from standard input until EOF
+    io_kbhit();
+    while (_A != 0) {
+        cin();
+        *b:load_p = _A;
+        load_p++;
+        if (load_p >= $9000) { break; } // up to 20KB of source!
+        io_kbhit();
+    }
+    *b:load_p = 0; // null terminator
+
+    if (load_p > $4000) {
+        src_addr = $4000;
+        src_len  = load_p - $4000;
+        out_addr = $0800;
+
+        compile_program();
+
+        // Stream compiled raw 6502 machine code directly to stdout!
+        i = 0;
+        while (i < code_len) {
+            _A = *b:(out_addr + i);
+            cout();
+            i++;
+        }
+    }
+
+    return 0;
+}
