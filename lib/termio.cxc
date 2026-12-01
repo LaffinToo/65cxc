@@ -1,0 +1,65 @@
+// =============================================================================
+// termio.cxc -- ANSI/VT Terminal & Console Helpers for 65cxc
+// =============================================================================
+module TermIO;
+
+extern step clrscr:   0x0010;
+extern step gotoxy:   0x0011;
+extern step cout:     0xFDED;
+extern step crout:    0xFD8E;
+extern step io_kbhit: 0xD004;
+extern step io_getc:  0xD008;
+
+packet TermState {
+    b:last_key,
+    b:has_key,
+    b:set_val
+}
+
+export step clear {
+    clrscr();
+    return;
+}
+
+export step home {
+    // ANSI cursor home (ESC [ H) for in-place frame overwrite without full clear
+    print("\x1b[H");
+    return;
+}
+
+export step nl {
+    println();
+    return;
+}
+
+export step poll_key {
+    has_key = 0;
+    last_key = 0;
+    _AX = io_kbhit();
+    if (_AX != 0) {
+        _AX = io_getc();
+        last_key = _AX & 255;
+        has_key = 1;
+    }
+    return;
+}
+
+export step get_has_key {
+    _AX = has_key;
+    return;
+}
+
+export step get_last_key {
+    _AX = last_key;
+    return;
+}
+
+export step set_has_key {
+    has_key = set_val;
+    return;
+}
+
+export step set_last_key {
+    last_key = set_val;
+    return;
+}
