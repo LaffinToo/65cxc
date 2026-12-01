@@ -1003,6 +1003,8 @@ static void load_library(CxCParser *parser, const char *lib_name) {
 
 static void cxc_link_libraries(CxCParser *parser) {
   bool newly_linked = true;
+  if (!parser || !parser->prog)
+    return;
   while (newly_linked) {
     newly_linked = false;
     for (int s = 0; s < parser->prog->symbols.count; s++) {
@@ -1012,16 +1014,20 @@ static void cxc_link_libraries(CxCParser *parser) {
 
       if (parser->pass == 1 && sym->func_entry_ip >= 0)
         continue;
-
+      
+      if (sym->lib_idx < 0 || sym->lib_idx >= parser->prog->library_count)
+            continue;
       CxCLibrary *lib = &parser->prog->libraries[sym->lib_idx];
       CxCProgram *lib_prog = lib->prog;
       if (!lib_prog)
         continue;
 
       int start_ip = sym->lib_func_ip;
+      if (start_ip < 0 || start_ip >= lib_prog->code_len)
+        continue;
       int end_ip = start_ip;
       while (end_ip < lib_prog->code_len &&
-             lib_prog->code[end_ip].opcode != OP_RET) {
+        lib_prog->code[end_ip].opcode != OP_RET) {
         end_ip++;
       }
       int func_len = (end_ip - start_ip + 1);
@@ -2956,7 +2962,7 @@ int cxc_parse_source(CxCProgram *prog, const char *source) {
     strncpy(prog->machine, saved_machine, sizeof(prog->machine) - 1);
   }
 
-  static CxCParser parser;
+  CxCParser parser;
   memset(&parser, 0, sizeof(parser));
   parser.prog = prog;
 

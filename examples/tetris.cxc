@@ -1,24 +1,9 @@
 // =============================================================================
-// tetris.cxc -- Authentic 1984 Alexey Pajitnov Text-Mode Tetris Homage
-// Specification: v2.11.0 | Machine Profile: "cxcm" / Terminal
-//
-// Faithful recreation of the original 1984 Soviet Elektronika 60 display:
-//   - 10x20 Playfield Matrix
-//   - Pajitnov "<!" and "!>" bracketed walls with " ." dot matrix background
-//   - "[]" Double-Bracket Tetrominoes (I, J, L, O, S, T, Z)
-//   - Real-time Gravity Drop, Collision Detection & Full-Row Clearing
-//   - Non-blocking I/O ('A'=Left, 'D'=Right, 'W'=Rotate, 'S'=Drop, 'Q'=Quit)
+// tetris.cxc -- 1984 Text-Mode Tetris Homage (Flicker-Reduced via termio.cxc)
 // =============================================================================
 module Tetris1984;
 
-// Console and Terminal Hooks
-extern step clrscr:   0x0010;
-extern step gotoxy:   0x0011;
-extern step cout:     0xFDED;
-extern step crout:    0xFD8E;
-extern step io_kbhit: 0xD004;
-extern step io_getc:  0xD008;
-extern step io_delay: 0x0012;
+import "termio.cxc";
 
 packet TetrisState {
     // 10x20 Matrix (200 bytes)
@@ -51,10 +36,11 @@ packet TetrisState {
     b:can_move,
     b:key_in,
     b:row_full,
-    b:k_idx
+    b:k_idx,
+    b:dirty,
+    b:moved
 }
 
-// Forward declarations
 step init_game;
 step spawn_piece;
 step test_collision;
@@ -68,13 +54,7 @@ step handle_input;
 step draw_board;
 step game_loop;
 
-// -----------------------------------------------------------------------------
-// Piece Coordinate Definitions
-// Types: 0=I, 1=O, 2=T, 3=S, 4=Z, 5=J, 6=L
-// -----------------------------------------------------------------------------
 step setup_piece_coords {
-    // Base piece offsets relative to (piece_x, piece_y)
-    // I: [][][][]
     if (cur_type == 0) {
         px[0] = 0; py[0] = 1;
         px[1] = 1; py[1] = 1;
@@ -82,8 +62,6 @@ step setup_piece_coords {
         px[3] = 3; py[3] = 1;
         return;
     }
-    // O: [][]
-    //    [][]
     if (cur_type == 1) {
         px[0] = 1; py[0] = 0;
         px[1] = 2; py[1] = 0;
@@ -91,8 +69,6 @@ step setup_piece_coords {
         px[3] = 2; py[3] = 1;
         return;
     }
-    // T:  []
-    //   [][][]
     if (cur_type == 2) {
         px[0] = 1; py[0] = 0;
         px[1] = 0; py[1] = 1;
@@ -100,8 +76,6 @@ step setup_piece_coords {
         px[3] = 2; py[3] = 1;
         return;
     }
-    // S:  [][]
-    //   [][]
     if (cur_type == 3) {
         px[0] = 1; py[0] = 0;
         px[1] = 2; py[1] = 0;
@@ -109,8 +83,6 @@ step setup_piece_coords {
         px[3] = 1; py[3] = 1;
         return;
     }
-    // Z: [][]
-    //     [][]
     if (cur_type == 4) {
         px[0] = 0; py[0] = 0;
         px[1] = 1; py[1] = 0;
@@ -118,8 +90,6 @@ step setup_piece_coords {
         px[3] = 2; py[3] = 1;
         return;
     }
-    // J: []
-    //    [][][]
     if (cur_type == 5) {
         px[0] = 0; py[0] = 0;
         px[1] = 0; py[1] = 1;
@@ -127,8 +97,6 @@ step setup_piece_coords {
         px[3] = 2; py[3] = 1;
         return;
     }
-    // L:     []
-    //    [][][]
     if (cur_type == 6) {
         px[0] = 2; py[0] = 0;
         px[1] = 0; py[1] = 1;
@@ -138,9 +106,6 @@ step setup_piece_coords {
     }
 }
 
-// -----------------------------------------------------------------------------
-// Matrix Initialization & Piece Spawning
-// -----------------------------------------------------------------------------
 step init_game {
     w:i = 0;
     while (i < 200) {
@@ -153,7 +118,9 @@ step init_game {
     game_over = 0;
     quit_requested = 0;
     tick_counter = 0;
-    drop_speed = 30; // drop every 30 loop cycles
+    drop_speed = 30;
+    dirty = 1;
+    moved = 0;
 
     cur_type = 0;
     spawn_piece();
@@ -165,18 +132,12 @@ step spawn_piece {
     cur_rot = 0;
     setup_piece_coords();
 
-    // Check if spawn position collides (Game Over)
     test_collision();
     if (can_move == 0) {
         game_over = 1;
     }
 }
 
-// -----------------------------------------------------------------------------
-// Collision Detection
-// Tests if (px[k] + piece_x, py[k] + piece_y) is valid and unblocked.
-// Returns can_move = 1 (valid) or 0 (blocked).
-// -----------------------------------------------------------------------------
 step test_collision {
     can_move = 1;
     k_idx = 0;
@@ -184,13 +145,11 @@ step test_collision {
         w:tx = px[k_idx] + piece_x;
         w:ty = py[k_idx] + piece_y;
 
-        // Wall & Floor Boundaries
         if (tx < 0 || tx >= 10 || ty < 0 || ty >= 20) {
             can_move = 0;
             return;
         }
 
-        // Occupied Board Cells
         cell_idx = ty * 10 + tx;
         if (board[cell_idx] != 0) {
             can_move = 0;
@@ -201,9 +160,6 @@ step test_collision {
     }
 }
 
-// -----------------------------------------------------------------------------
-// Piece Locking & Line Clearing
-// -----------------------------------------------------------------------------
 step lock_piece {
     k_idx = 0;
     while (k_idx < 4) {
@@ -217,14 +173,13 @@ step lock_piece {
     score = score + 10;
     check_lines();
 
-    // Cycle to next piece type (0..6)
     cur_type = (cur_type + 1) % 7;
     spawn_piece();
 }
 
 step check_lines {
     w:y = 19;
-    while (1) { // counts 19..0; breaks at 0 (w can't go negative)
+    while (1) {
         row_full = 1;
         w:x = 0;
         while (x < 10) {
@@ -239,7 +194,6 @@ step check_lines {
             lines_cleared++;
             score = score + 100;
 
-            // Collapse rows down
             w:cy = y;
             while (cy > 0) {
                 w:cx = 0;
@@ -252,14 +206,12 @@ step check_lines {
                 cy--;
             }
 
-            // Clear top row
             w:cx = 0;
             while (cx < 10) {
                 board[cx] = 0;
                 cx++;
             }
 
-            // Recheck current row since it now has row above it
             y++;
         }
 
@@ -268,49 +220,17 @@ step check_lines {
     }
 }
 
-// -----------------------------------------------------------------------------
-// Piece Rotation & Movement
-// -----------------------------------------------------------------------------
 step rotate_piece {
-    // 'O' piece doesn't rotate
+    moved = 0;
     if (cur_type == 1) {
         return;
     }
 
-    // Backup current coordinates
     next_px[0] = px[0]; next_py[0] = py[0];
     next_px[1] = px[1]; next_py[1] = py[1];
     next_px[2] = px[2]; next_py[2] = py[2];
     next_px[3] = px[3]; next_py[3] = py[3];
 
-    // 'I' piece toggles between horizontal and vertical
-    if (cur_type == 0) {
-        if (cur_rot == 0) {
-            px[0] = 2; py[0] = 0;
-            px[1] = 2; py[1] = 1;
-            px[2] = 2; py[2] = 2;
-            px[3] = 2; py[3] = 3;
-            cur_rot = 1;
-        } else {
-            px[0] = 0; py[0] = 1;
-            px[1] = 1; py[1] = 1;
-            px[2] = 2; py[2] = 1;
-            px[3] = 3; py[3] = 1;
-            cur_rot = 0;
-        }
-
-        test_collision();
-        if (can_move == 0) {
-            px[0] = next_px[0]; py[0] = next_py[0];
-            px[1] = next_px[1]; py[1] = next_py[1];
-            px[2] = next_px[2]; py[2] = next_py[2];
-            px[3] = next_px[3]; py[3] = next_py[3];
-            cur_rot = 1 - cur_rot;
-        }
-        return;
-    }
-
-    // Clockwise 90-degree rotation: (new_x = 2 - y, new_y = x)
     k_idx = 0;
     while (k_idx < 4) {
         b:ox = px[k_idx];
@@ -322,77 +242,86 @@ step rotate_piece {
 
     test_collision();
     if (can_move == 0) {
-        // Revert on collision
         px[0] = next_px[0]; py[0] = next_py[0];
         px[1] = next_px[1]; py[1] = next_py[1];
         px[2] = next_px[2]; py[2] = next_py[2];
         px[3] = next_px[3]; py[3] = next_py[3];
+    } else {
+        moved = 1;
     }
 }
 
 step move_left {
+    moved = 0;
     piece_x--;
     test_collision();
     if (can_move == 0) {
         piece_x++;
+    } else {
+        moved = 1;
     }
 }
 
 step move_right {
+    moved = 0;
     piece_x++;
     test_collision();
     if (can_move == 0) {
         piece_x--;
+    } else {
+        moved = 1;
     }
 }
 
 step move_down {
+    moved = 0;
     piece_y++;
     test_collision();
     if (can_move == 0) {
         piece_y--;
         lock_piece();
     }
+    dirty = 1;
 }
 
-// -----------------------------------------------------------------------------
-// Non-blocking Input Handling
-// -----------------------------------------------------------------------------
 step handle_input {
-    _AX = io_kbhit();
-    if (_AX != 0) {
-        _AX = io_getc();
-        key_in = _AX & 255;
+    TermIO::poll_key();
+    if (TermIO::get_has_key() != 0) {
+        key_in = TermIO::get_last_key();
 
-        // 'a' or 'A': Left
-        if (key_in == 97 || key_in == 65) { move_left(); draw_board(); }
-        // 'd' or 'D': Right
-        if (key_in == 100 || key_in == 68) { move_right(); draw_board(); }
-        // 'w' or 'W' or Space (32): Rotate
-        if (key_in == 119 || key_in == 87 || key_in == 32) { rotate_piece(); draw_board(); }
-        // 's' or 'S': Soft drop
-        if (key_in == 115 || key_in == 83) { move_down(); draw_board(); }
-        // 'q' or 'Q': Quit
-        if (key_in == 113 || key_in == 81) { quit_requested = 1; }
+        if (key_in == 97 || key_in == 65) {
+            move_left();
+            if (moved != 0) { dirty = 1; }
+        }
+        if (key_in == 100 || key_in == 68) {
+            move_right();
+            if (moved != 0) { dirty = 1; }
+        }
+        if (key_in == 119 || key_in == 87 || key_in == 32) {
+            rotate_piece();
+            if (moved != 0) { dirty = 1; }
+        }
+        if (key_in == 115 || key_in == 83) {
+            move_down();
+        }
+        if (key_in == 113 || key_in == 81) {
+            quit_requested = 1;
+        }
     }
 }
 
-// -----------------------------------------------------------------------------
-// Authentic 1984 Pajitnov Terminal Board Renderer
-// -----------------------------------------------------------------------------
 step draw_board {
-    clrscr();
+    TermIO::home();
 
     print("      T E T R I S  ( 1 9 8 4 )\n");
     print("  ==============================\n");
 
     draw_y = 0;
     while (draw_y < 20) {
-        print("  <!"); // Left boundary wall
+        print("  <!");
 
         draw_x = 0;
         while (draw_x < 10) {
-            // Check if cell is part of active falling piece
             b:is_active = 0;
             k_idx = 0;
             while (k_idx < 4) {
@@ -404,17 +333,16 @@ step draw_board {
 
             cell_idx = draw_y * 10 + draw_x;
             if (is_active != 0 || board[cell_idx] != 0) {
-                print("[]"); // Authentic double-bracket tetromino
+                print("[]");
             } else {
-                print(" ."); // Authentic Pajitnov dot-matrix grid
+                print(" .");
             }
 
             draw_x++;
         }
 
-        print("!>"); // Right boundary wall
+        print("!>");
 
-        // Side Information Panel
         if (draw_y == 2)  { print("   SCORE : "); print(score); }
         if (draw_y == 4)  { print("   LINES : "); print(lines_cleared); }
         if (draw_y == 8)  { print("   CONTROLS:"); }
@@ -422,42 +350,41 @@ step draw_board {
         if (draw_y == 10) { print("     [W] Rotate  [S] Drop"); }
         if (draw_y == 11) { print("     [Q] Quit"); }
 
-        println();
+        TermIO::nl();
         draw_y++;
     }
 
-    print("  <!====================!>\n"); // Bottom floor
+    print("  <!====================!>\n");
+    dirty = 0;
 }
 
-// -----------------------------------------------------------------------------
-// Main Game Engine Loop
-// -----------------------------------------------------------------------------
 step game_loop {
     init_game();
+    TermIO::clear();
     draw_board();
 
-    // Run game until game over, user quit, or demo completion (1000 ticks)
     while (game_over == 0 && quit_requested == 0 && tick_counter < 1000) {
         handle_input();
 
         tick_counter++;
         if (tick_counter % drop_speed == 0) {
             move_down();
-            draw_board();
         }
 
-        io_delay(25);
+        if (dirty != 0) {
+            draw_board();
+        }
     }
 
-    println();
+    TermIO::nl();
     print("=================================================================\n");
     if (game_over != 0) {
         print("                    G A M E   O V E R                    \n");
     } else {
         print("               T E T R I S   S E S S I O N               \n");
     }
-    print("  * Final Score : "); print(score); println();
-    print("  * Lines Made  : "); print(lines_cleared); println();
+    print("  * Final Score : "); print(score); TermIO::nl();
+    print("  * Lines Made  : "); print(lines_cleared); TermIO::nl();
     print("=================================================================\n");
 }
 
