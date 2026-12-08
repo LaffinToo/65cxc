@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include "cxc.h"
 
 #define CXC_DEFAULT_PACKET_SIZE 0
 
@@ -47,7 +48,7 @@ typedef struct {
     char           name[32];
     uint16_t       total_size;
     int            field_count;
-    CxCPacketField fields[64];
+    CxCPacketField fields[CXC_MAX_PACKET_FIELDS];
 } CxCPacketDef;
 
 void            cxc_packet_init(CxCPacketDef *pkt, const char *name);

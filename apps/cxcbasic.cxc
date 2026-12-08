@@ -1,0 +1,2455 @@
+// =============================================================================
+// cxcbasic.cxc -- Contiguous 12 KB ROM ($D000-$FFFF) Table-Driven BASIC VM
+//   Target: Apple II / cxcmachine (Pure 65cxc b:/w: v2.11.5-compatible)
+//   ROM Layout ($D000-$FFFF):
+//     $D000-$D026 : Master Jump Table (ROM_INIT, sin/sout, BASIC entry points)
+//     $D027-$FFF9 : Contiguous code + unified OP_META / OP_EXEC_VEC / bit-7 tables
+//     $FFFA-$FFFF : 6502 NMI / RESET ($D000) / IRQ vectors
+//   RAM Layout (Zero Static BSS — Overlaps Host / DOS Pointers):
+//     $0006-$001F : Configurable @zp pointer pool (DOS 3.3 / ProDOS safe)
+//     $0069/$006A : Host LOMEM (inherited at boot, fallback $0800) -> grows UP
+//     $0073/$0074 : Host HIMEM (inherited from DOS $9600/$BE00, fallback $BFFF) -> grows DOWN
+//     $0200-$02FF : Shared hardware input buffer
+//     $0300-$03CF : 16-B container header ($0300) + OS hook stubs ($0310+)
+// =============================================================================
+// -----------------------------------------------------------------------------
+// Configurable Target Constants (Tailored for Apple II / DOS 3.3 / ProDOS)
+// -----------------------------------------------------------------------------
+
+// Unified OP_META Role Bitmasks
+
+// Apple II Monitor ROM fallbacks (used if $0310 hooks are unpatched)
+extern step apple_rdkey: $FD0C;
+extern step apple_cout:  $FDED;
+
+
+extern step hook_cin_stub: $0310;
+extern step hook_cout_stub: $0313;
+extern step hook_kbhit_stub: $0316;// -----------------------------------------------------------------------------
+// Zero-Page Pointers (@zp -> placed starting at $06)
+// -----------------------------------------------------------------------------
+w:in_buf_addr;      // $0200
+w:comp_base;        // $0300
+w:himem_addr;       // Inherited from $73/$74 (downward data ceiling)
+w:rodata_addr;      // Inherited from $69/$6A (upward LOMEM base)
+w:rodata_ptr;
+w:rodata_size;
+w:program_addr;     // Follows rodata upward
+w:program_size;
+w:head_off;
+w:cur_off;
+w:found_off;
+w:data_addr;        // Downward-allocated scalar base
+w:data_floor;       // Lowest downward-allocated address (collision ceiling)
+w:data_size;
+w:str_pool_addr;
+w:str_pool_ptr;
+w:out_buf_ptr;
+
+// Hot Compiler, Lexer & VM Pointers in ZP
+w:src_ptr;
+w:emit_ptr;
+w:pc;
+w:end_pc;
+w:eval_sp;
+w:ptr_tmp;
+w:src_copy;
+w:dst_copy;
+w:zp_tbl;
+w:scan_pp;
+
+// Downward Workspace Table Base Pointers (896 B total carved below HIMEM)
+w:ws_var_types;     // 64 B
+w:ws_var_names;     // 384 B
+w:ws_arr_types;     // 16 B
+w:ws_arr_base;      // 32 B
+w:ws_arr_stride;    // 32 B
+w:ws_arr_names;     // 96 B
+w:ws_dfn_names;     // 48 B
+w:ws_dfn_param;     // 8 B
+w:ws_dfn_ret;       // 8 B
+w:ws_dfn_pc;        // 16 B
+w:ws_gosub_pc;      // 32 B
+w:ws_gosub_off;     // 32 B
+w:ws_for_var;       // 8 B
+w:ws_for_lim_lo;    // 16 B
+w:ws_for_lim_hi;    // 16 B
+w:ws_for_stp_lo;    // 16 B
+w:ws_for_stp_hi;    // 16 B
+w:ws_for_pc;        // 16 B
+w:ws_for_off;       // 16 B
+w:ws_ipatch_stk;    // 16 B
+w:ws_num_buf;       // 8 B
+w:ws_floor;         // Lowest workspace address
+
+// -----------------------------------------------------------------------------
+// Compact Scalar State Registers
+// -----------------------------------------------------------------------------
+w:sys_arg;
+w:str_pool_size = 512;
+b:hdr_flags     = 1;
+b:cur_int_mode  = 0;
+w:line_count    = 0;
+w:var_count     = 0;
+b:arr_count     = 0;
+b:dfn_count     = 0;
+
+// Compiler & Lexer registers
+b:cur_ch;
+b:tk;
+w:tok_lo;
+w:tok_hi;
+b:tok_num_is_fp;
+b:tok_var_type;
+b:cmp_i;
+b:comp_err;
+w:err_line;
+w:tok_name_ptr;
+b:tok_name_len;
+b:expr_type;
+b:lhs_type;
+b:idx;
+w:cur_line;
+w:line_bc_start;
+w:scan_line;
+w:target_line;
+b:cur_op;
+b:tmp_var;
+w:tmp_val;
+w:arr_pool_ptr;
+b:is_2d;
+w:patch_ptr;
+b:ipatch_sp = 0;
+w:dec_sv_end = 0;
+b:find_i;
+// Hoisted step-locals (2.11.5 keeps no step-body scope; re-entrant steps use stacks)
+b:len; b:ch; b:val; b:nib;
+w:mmc; w:mfc; w:dmc;
+w:plcnt; w:wo;
+b:so; b:meta;
+b:entry_idx; b:ch_tbl;
+b:cnt; b:lim; w:names_base; w:types_base;
+w:fnc;
+w:fsv; b:dim2_factor; b:dim2_dim; b:dim2_let;
+b:lop; b:llt;
+w:ssv; w:slt;
+w:po_del; w:so_del; w:po_set; w:so_set; w:no;
+b:ni; b:sidx; b:cur;
+b:meta_dse; w:stmt_end; b:tail_op; b:meta_dlb; b:ridx; b:tidx;
+w:co; w:rw;
+b:lop_sp = 0; b:lop_stk[64]; b:llt_sp = 0; b:llt_stk[64];
+w:fsv_sp = 0; w:fsv_stk[64]; b:dim2_sp = 0; b:dim2_stk[64];
+step lop_push {
+    if (lop_sp >= 64) { lop_sp = 63; llt_sp = 63; comp_err = 4; err_line = cur_line; }
+    lop_stk[lop_sp] = lop; llt_stk[llt_sp] = llt; lop_sp++; llt_sp++;
+}
+step lop_pop {
+    lop_sp--; llt_sp--; lop = lop_stk[lop_sp]; llt = llt_stk[llt_sp];
+}
+step fac_push {
+    if (fsv_sp >= 64) { fsv_sp = 63; dim2_sp = 63; comp_err = 4; err_line = cur_line; }
+    fsv_stk[fsv_sp] = fsv; dim2_stk[dim2_sp] = dim2_factor; fsv_sp++; dim2_sp++;
+}
+step fac_pop {
+    fsv_sp--; dim2_sp--; fsv = fsv_stk[fsv_sp]; dim2_factor = dim2_stk[dim2_sp];
+}
+
+// -----------------------------------------------------------------------------
+// Forward Declarations (Needed for Function-Pointer Tables)
+// -----------------------------------------------------------------------------
+step rom_init_hooks;
+step rom_cin;
+step rom_cout;
+step rom_kbhit;
+step rom_sin;
+step rom_sout;
+step rom_phex;
+step rom_pu16;
+step abi_putc;
+step abi_puts;
+step abi_getline;
+step abi_print_uint;
+step abi_print_sint;
+step abi_sys_call;
+step mf24_norm;
+step mf24_from_int;
+step mf24_to_int;
+step mf24_add;
+step mf24_sub;
+step mf24_mul;
+step mf24_div;
+step mf24_cmp;
+step mf24_parse;
+step mf24_print;
+step parse_signed_int16;
+step parse_signed_mf24;
+step intern_rodata_bytes;
+step next_char;
+step skip_ws;
+step match_bit7_table;
+step next_token;
+step find_or_add_sym;
+step find_line_link;
+step scan_skip_op;
+step emit_b;
+step emit_w;
+step emit_coerce_to;
+step compile_builtin_fn;
+step compile_factor;
+step compile_term;
+step compile_expr;
+step compile_stmt;
+
+// Statement compiler handlers (indexed by STMT_COMP_VEC)
+step cstmt_nop;
+step cstmt_let;
+step cstmt_print;
+step cstmt_goto;
+step cstmt_gosub;
+step cstmt_return;
+step cstmt_if;
+step cstmt_for;
+step cstmt_next;
+step cstmt_poke;
+step cstmt_sys;
+step cstmt_rem;
+step cstmt_end;
+step cstmt_input;
+step cstmt_data;
+step cstmt_read;
+step cstmt_restore;
+step cstmt_dim;
+step cstmt_on;
+step cstmt_def;
+step cstmt_option;
+
+// VM opcode handlers (indexed by OP_EXEC_VEC)
+step op_nop;
+step op_push_imm;
+step op_push_var;
+step op_peek;
+step op_add_i16;
+step op_sub_i16;
+step op_mul_i16;
+step op_div_i16;
+step op_eq_i16;
+step op_lt_i16;
+step op_gt_i16;
+step op_i16_to_mf24;
+step op_mf24_to_i16;
+step op_store_var;
+step op_poke;
+step op_sys;
+step op_goto;
+step op_if_line;
+step op_gosub;
+step op_return;
+step op_for_i16;
+step op_next_i16;
+step op_print_i16;
+step op_print_mf24;
+step op_print_nl;
+step op_input_mf24;
+step op_input_i16;
+step op_input_str;
+step op_read_mf24;
+step op_push_str;
+step op_add_mf24;
+step op_sub_mf24;
+step op_mul_mf24;
+step op_div_mf24;
+step op_str_cat;
+step op_str_eq;
+step op_fn_len;
+step op_fn_left;
+step op_fn_right;
+step op_fn_mid;
+step op_fn_chr;
+step op_fn_asc;
+step op_fn_str_mf24;
+step op_fn_val;
+step op_fn_int;
+step op_fn_abs_i16;
+step op_print_str;
+step op_eq_mf24;
+step op_lt_mf24;
+step op_gt_mf24;
+step op_abs_mf24;
+step op_for_mf24;
+step op_next_mf24;
+step op_fn_str_i16;
+step op_read_i16;
+step op_read_str;
+step op_restore;
+step op_dim_alloc;
+step op_arr_load;
+step op_arr_store;
+step op_on_branch;
+step op_def_skip;
+step op_fn_call;
+step op_data_block;
+step op_if_inline;
+
+// Stream-as-you-go decompiler & exports
+step dec_emit_name;
+step dec_print_op_str;
+step dec_stream_expr;
+step decompile_line_bytecode;
+step cmd_bye;
+export step rom_boot;
+export step init_system;
+export step delete_line;
+export step set_line;
+export step list_program;
+export step run;
+export step exec_direct;
+export step repl_loop;
+
+// -----------------------------------------------------------------------------
+// Bit-7 Terminated String Tables & Unified Descriptor/Vector Tables (ROM)
+// -----------------------------------------------------------------------------
+table b KW_TABLE[96] = [
+    76, 69, 212, 80, 82, 73, 78, 212, 71, 79,
+    84, 207, 71, 79, 83, 85, 194, 82, 69, 84,
+    85, 82, 206, 73, 198, 84, 72, 69, 206, 70,
+    79, 210, 84, 207, 78, 69, 88, 212, 80, 79,
+    75, 197, 80, 69, 69, 203, 83, 89, 211, 82,
+    69, 205, 69, 78, 196, 83, 84, 69, 208, 73,
+    78, 80, 85, 212, 68, 65, 84, 193, 82, 69,
+    65, 196, 82, 69, 83, 84, 79, 82, 197, 68,
+    73, 205, 79, 206, 68, 69, 198, 70, 206, 79,
+    80, 84, 73, 79, 206, 0
+];
+
+table b FN_TABLE[39] = [
+    76, 69, 206, 76, 69, 70, 84, 164, 82, 73,
+    71, 72, 84, 164, 77, 73, 68, 164, 67, 72,
+    82, 164, 65, 83, 195, 83, 84, 82, 164, 86,
+    65, 204, 73, 78, 212, 65, 66, 211, 0
+];
+
+table b DIR_TABLE[14] = [
+    82, 85, 206, 76, 73, 83, 212, 78, 69, 215,
+    66, 89, 197, 0
+];
+
+// Bit-7 operator & keyword strings for LIST decompiler (indexed 0..17)
+table b OP_STR_TABLE[73] = [
+    32, 43, 160, 32, 45, 160, 32, 42, 160, 32,
+    47, 160, 32, 61, 160, 32, 60, 160, 32, 62,
+    160, 80, 69, 69, 203, 80, 82, 73, 78, 84,
+    160, 71, 79, 84, 79, 160, 71, 79, 83, 85,
+    66, 160, 73, 70, 160, 82, 69, 84, 85, 82,
+    206, 70, 79, 82, 160, 78, 69, 88, 212, 68,
+    73, 77, 160, 32, 84, 72, 69, 78, 160, 82,
+    69, 205, 0
+];
+
+table b ERR_PREFIX[7] = [
+    63, 69, 82, 82, 79, 82, 160
+];
+table b ERR_IN[4] = [
+    32, 73, 78, 160
+];
+table b ERR_NO_LINE[8] = [
+    63, 78, 79, 32, 76, 73, 78, 197
+];
+table b ERR_NO_MEM[10] = [
+    63, 78, 79, 32, 77, 69, 77, 79, 82, 217
+];
+// Compiler binary operator token lookup (tk 40..46: + - * / = < >)
+table b TOK_OP_I16[7] = [
+    4, 5, 6, 7, 8, 9, 10
+];
+table b TOK_OP_MF24[7] = [
+    35, 36, 37, 38, 52, 53, 54
+];
+// Direct Command Vector Table (0..3)
+
+
+// Statement Compiler Vector Table (tk 10..34 -> index 0..24)
+
+
+// Unified 1-Byte-Per-Opcode Metadata ($00..$45): arg_len[2:0] | flags
+table b OP_META[70] = [
+    0, 4, 1, 64, 72, 72, 72, 72, 72, 72,
+    72, 0, 0, 0, 0, 0, 17, 16, 16, 98,
+    83, 98, 96, 81, 97, 80, 80, 96, 33, 33,
+    33, 33, 4, 0, 0, 72, 72, 72, 72, 72,
+    72, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 80, 72, 72, 72, 0, 81, 97, 0, 33,
+    33, 34, 82, 2, 18, 23, 34, 3, 36, 82
+];
+
+// Parallel OP_STR_TABLE index for each opcode ($00..$45; 255 = none)
+table b OP_STR_IDX[70] = [
+    255, 255, 255, 7, 0, 1, 2, 3, 4, 5,
+    6, 255, 255, 255, 255, 255, 255, 255, 255, 9,
+    11, 10, 12, 13, 14, 8, 8, 8, 255, 255,
+    255, 255, 255, 255, 255, 0, 1, 2, 3, 0,
+    4, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 8, 4, 5, 6, 255, 13, 14, 255, 255,
+    255, 255, 15, 255, 255, 255, 255, 255, 255, 11
+];
+
+// Unified VM Execution Vector Table ($00..$45 -> direct step address)
+
+
+// -----------------------------------------------------------------------------
+// $D000 Master Jump Table (Fixed 3-Byte Stride Entry Points)
+// -----------------------------------------------------------------------------
+// $D000: ROM_INIT      -> rom_boot
+// $D003: ROM_CIN       -> rom_cin
+// $D006: ROM_COUT      -> rom_cout
+// $D009: ROM_KBHIT     -> rom_kbhit
+// $D00C: ROM_SIN       -> rom_sin
+// $D00F: ROM_SOUT      -> rom_sout
+// $D012: ROM_PHEX      -> rom_phex
+// $D015: ROM_PU16      -> rom_pu16
+// $D018: BASIC_REPL    -> repl_loop
+// $D01B: BASIC_RUN     -> run
+// $D01E: BASIC_LIST    -> list_program
+// $D021: BASIC_SETLINE -> set_line
+// $D024: BASIC_DELLINE -> delete_line
+
+// -----------------------------------------------------------------------------
+// ROM Core Interface: $0310 RAM Stub Init + Bit-7 Terminated sin / sout
+// -----------------------------------------------------------------------------
+step rom_init_hooks {
+    ptr_tmp = $0310;
+    *b:ptr_tmp = $A9; ptr_tmp++; *b:ptr_tmp = $00; ptr_tmp++; *b:ptr_tmp = $60; ptr_tmp++;
+    *b:ptr_tmp = $A9; ptr_tmp++; *b:ptr_tmp = $00; ptr_tmp++; *b:ptr_tmp = $60; ptr_tmp++;
+    *b:ptr_tmp = $A9; ptr_tmp++; *b:ptr_tmp = $00; ptr_tmp++; *b:ptr_tmp = $60;
+}
+
+step rom_cin {
+    _A = hook_cin_stub();
+    if (_A == 0) { _A = apple_rdkey() & $7F; }
+    return _A;
+}
+
+step rom_cout {
+    sys_arg = _A;
+    hook_cout_stub();
+    _A = sys_arg | $80;
+    apple_cout(_A);
+}
+
+step rom_kbhit {
+    return hook_kbhit_stub();
+}
+
+step rom_sin {
+    len = 0;
+    ch  = 0;
+    dst_copy = $0200;
+    while (1 == 1) {
+        ch = rom_cin() & $7F;
+        if (ch == $0D || ch == $0A) {
+            _A = $0D; rom_cout();
+            if (len == 0) { *b:dst_copy = $80; }
+            else { dst_copy--; *b:dst_copy = *b:dst_copy | $80; }
+            ptr_tmp = $0200;
+            return len;
+        }
+        if (ch == $08 || ch == $7F) {
+            if (len > 0) {
+                len--; dst_copy--;
+                _A = $08; rom_cout(); _A = $20; rom_cout(); _A = $08; rom_cout();
+            }
+        } else {
+            if (ch >= $20 && len < 254) {
+                *b:dst_copy = ch; dst_copy++; len++;
+                _A = ch; rom_cout();
+            }
+        }
+    }
+}
+
+step rom_sout {
+    ch = 0;
+    while (1 == 1) {
+        ch = *b:ptr_tmp;
+        ptr_tmp++;
+        _A = ch & $7F;
+        if (_A != 0) { rom_cout(); }
+        if ((ch & $80) != 0) { return; }
+    }
+}
+
+step rom_phex {
+    val = _A;
+    nib = (val >> 4) & $0F;
+    if (nib < 10) { _A = nib + 48; } else { _A = nib + 55; }
+    rom_cout();
+    nib = val & $0F;
+    if (nib < 10) { _A = nib + 48; } else { _A = nib + 55; }
+    rom_cout();
+}
+
+step rom_pu16 {
+    abi_print_uint();
+}
+
+export step rom_boot {
+    rom_init_hooks();
+    repl_loop();
+}
+
+// -----------------------------------------------------------------------------
+// Platform I/O Bridge
+// -----------------------------------------------------------------------------
+step abi_putc {
+    if (out_buf_ptr != 0) { *b:out_buf_ptr = _A; out_buf_ptr++; return; }
+    rom_cout();
+}
+
+step abi_puts {
+    ch = 0;
+    while (1 == 1) {
+        ch = *b:ptr_tmp;
+        ptr_tmp++;
+        _A = ch & $7F;
+        if (_A != 0) { abi_putc(); }
+        if ((ch & $80) != 0) { return; }
+    }
+}
+
+step abi_getline {
+    rom_sin();
+    dst_copy = in_buf_addr;
+    while (1 == 1) {
+        _A = *b:dst_copy;
+        if ((_A & $80) != 0) {
+            *b:dst_copy = _A & $7F;
+            if (*b:dst_copy != 0) { dst_copy++; *b:dst_copy = 0; }
+            return;
+        }
+        dst_copy++;
+    }
+}
+
+step abi_print_uint {
+    if (tmp_val == 0) { _A = 48; abi_putc(); return; }
+    idx = 0;
+    while (tmp_val > 0) {
+        tmp_lo = tmp_val / 10;
+        tmp_hi = tmp_val - ((tmp_lo << 3) + (tmp_lo << 1));
+        zp_tbl = ws_num_buf + idx;
+        *b:zp_tbl = (tmp_hi & 15) + 48;
+        idx++;
+        tmp_val = tmp_lo;
+    }
+    while (idx > 0) {
+        idx--;
+        zp_tbl = ws_num_buf + idx;
+        _A = *b:zp_tbl;
+        abi_putc();
+    }
+}
+
+step abi_print_sint {
+    s_lhs = acc_lo;
+    if ((s_lhs & $8000) != 0) { _A = 45; abi_putc(); s_lhs = 0 - s_lhs; }
+    tmp_val = s_lhs;
+    abi_print_uint();
+}
+
+step abi_sys_call {
+    if (acc_lo == 0) { *w:data_addr = cycles; ptr_tmp = data_addr + 2; *w:ptr_tmp = 0; return; }
+    if (acc_lo == 1) { *w:data_addr = data_floor - (program_addr + program_size); ptr_tmp = data_addr + 2; *w:ptr_tmp = 0; return; }
+    _X = acc_lo & 255;
+    _A = *w:data_addr & 255;
+    *w:data_addr = _A;
+}
+
+// -----------------------------------------------------------------------------
+// 24-Bit Mini-Float Engine
+// -----------------------------------------------------------------------------
+step mf24_norm {
+    if (fa_man == 0 || fa_exp == 0) { fa_exp = 0; fa_sgn = 0; fa_man = 0; return; }
+    while ((fa_man & $8000) == 0) {
+        if (fa_exp <= 1) { fa_exp = 0; fa_sgn = 0; fa_man = 0; return; }
+        fa_man = fa_man << 1;
+        fa_exp--;
+    }
+}
+
+step mf24_from_int {
+    if (mf_s16 == 0) { fa_exp = 0; fa_sgn = 0; fa_man = 0; return; }
+    if ((mf_s16 & $8000) != 0) { fa_sgn = $80; fa_man = 0 - mf_s16; }
+    else { fa_sgn = 0; fa_man = mf_s16; }
+    fa_exp = 143;
+    mf24_norm();
+}
+
+step mf24_to_int {
+    if (fa_exp < 128) { mf_s16 = 0; return; }
+    if (fa_exp >= 143) { mf_tmp = fa_man; }
+    else { mf_shift = 143 - fa_exp; mf_tmp = fa_man >> mf_shift; }
+    if (fa_sgn != 0) { mf_s16 = 0 - mf_tmp; } else { mf_s16 = mf_tmp; }
+}
+
+step mf24_add {
+    if (fb_exp == 0) { return; }
+    if (fa_exp == 0) { fa_exp = fb_exp; fa_sgn = fb_sgn; fa_man = fb_man; return; }
+    if (fa_exp < fb_exp) {
+        mf_shift = fb_exp; fb_exp = fa_exp; fa_exp = mf_shift;
+        mf_shift = fb_sgn; fb_sgn = fa_sgn; fa_sgn = mf_shift;
+        mf_tmp   = fb_man; fb_man = fa_man; fa_man = mf_tmp;
+    }
+    mf_shift = fa_exp - fb_exp;
+    if (mf_shift >= 16) { return; }
+    fb_man = fb_man >> mf_shift;
+
+    if (fa_sgn == fb_sgn) {
+        mf_tmp = fa_man + fb_man;
+        if (mf_tmp < fa_man) {
+            fa_man = (mf_tmp >> 1) | $8000;
+            if (fa_exp < 255) { fa_exp++; }
+        } else { fa_man = mf_tmp; }
+        return;
+    }
+    if (fa_man >= fb_man) { fa_man = fa_man - fb_man; }
+    else { fa_man = fb_man - fa_man; fa_sgn = fb_sgn; }
+    mf24_norm();
+}
+
+step mf24_sub {
+    if (fb_exp != 0) { fb_sgn = fb_sgn ^ $80; }
+    mf24_add();
+}
+
+step mf24_mul {
+    mmc = 0;
+    mfc = 0;
+    if (fa_exp == 0 || fb_exp == 0) { fa_exp = 0; fa_sgn = 0; fa_man = 0; return; }
+    fa_sgn = fa_sgn ^ fb_sgn;
+    mf_tmp = (fa_exp + fb_exp) - 127;
+    if (mf_tmp == 0 || mf_tmp >= 255) { fa_exp = 0; fa_sgn = 0; fa_man = 0; return; }
+    fa_exp = mf_tmp & 255;
+
+    mf_prod_hi = 0;
+    mf_prod_lo = fb_man;
+    mmc = 16;
+    while (mmc > 0) {
+        if ((mf_prod_lo & 1) != 0) {
+            mfc = 0;
+            if ((mf_prod_hi + fa_man) >= $10000) { mfc = 1; }
+            mf_prod_hi = mf_prod_hi + fa_man;
+            mf_prod_lo = (mf_prod_lo >> 1) | ((mf_prod_hi & 1) << 15);
+            mf_prod_hi = (mf_prod_hi >> 1) | (mfc << 15);
+        } else {
+            mf_prod_lo = (mf_prod_lo >> 1) | ((mf_prod_hi & 1) << 15);
+            mf_prod_hi = mf_prod_hi >> 1;
+        }
+        mmc--;
+    }
+    if (mf_prod_lo >= $8000) {
+        if (mf_prod_hi == $FFFF) {
+            mf_prod_hi = $8000;
+            if (fa_exp < 254) { fa_exp++; } else { fa_exp = 0; fa_sgn = 0; fa_man = 0; return; }
+        } else { mf_prod_hi = mf_prod_hi + 1; }
+    }
+    fa_man = mf_prod_hi;
+    mf24_norm();
+}
+
+step mf24_div {
+    dmc = 0;
+    mfc = 0;
+    if (fa_exp == 0 || fb_exp == 0) { fa_exp = 0; fa_sgn = 0; fa_man = 0; return; }
+    fa_sgn = fa_sgn ^ fb_sgn;
+    mf_tmp = (fa_exp + 127) - fb_exp;
+    if (mf_tmp == 0 || mf_tmp >= 255) { fa_exp = 0; fa_sgn = 0; fa_man = 0; return; }
+    fa_exp = mf_tmp & 255;
+
+    if (fa_man >= fb_man) {
+        fa_man = fa_man >> 1;
+        if (fa_exp < 255) { fa_exp++; }
+    }
+    mf_rem = fa_man;
+    mf_prod_hi = 0;
+    dmc = 16;
+    while (dmc > 0) {
+        mf_prod_hi = mf_prod_hi << 1;
+        if (mf_rem >= $8000) { mf_rem = (mf_rem << 1) - fb_man; mf_prod_hi = mf_prod_hi | 1; }
+        else {
+            mf_rem = mf_rem << 1;
+            if (mf_rem >= fb_man) { mf_rem = mf_rem - fb_man; mf_prod_hi = mf_prod_hi | 1; }
+        }
+        dmc--;
+    }
+    mfc = 0;
+    if (mf_rem >= $8000) { mfc = 1; }
+    else { if ((mf_rem << 1) >= fb_man) { mfc = 1; } }
+    if (mfc == 1) {
+        if (mf_prod_hi == $FFFF) {
+            mf_prod_hi = $8000;
+            if (fa_exp < 254) { fa_exp++; } else { fa_exp = 0; fa_sgn = 0; fa_man = 0; return; }
+        } else { mf_prod_hi = mf_prod_hi + 1; }
+    }
+    fa_man = mf_prod_hi;
+    mf24_norm();
+}
+
+step mf24_cmp {
+    if (fa_exp == 0 && fb_exp == 0) { mf_cmp_res = 0; return; }
+    if (fa_exp == 0) { if (fb_sgn != 0) { mf_cmp_res = 1; } else { mf_cmp_res = -1; } return; }
+    if (fb_exp == 0) { if (fa_sgn != 0) { mf_cmp_res = -1; } else { mf_cmp_res = 1; } return; }
+    if (fa_sgn != fb_sgn) { if (fa_sgn != 0) { mf_cmp_res = -1; } else { mf_cmp_res = 1; } return; }
+    mf_cmp_res = 0;
+    if (fa_exp < fb_exp) { mf_cmp_res = -1; }
+    if (fa_exp > fb_exp) { mf_cmp_res = 1; }
+    if (mf_cmp_res == 0) {
+        if (fa_man < fb_man) { mf_cmp_res = -1; }
+        if (fa_man > fb_man) { mf_cmp_res = 1; }
+    }
+    if (fa_sgn != 0 && mf_cmp_res != 0) {
+        if (mf_cmp_res == 1) { mf_cmp_res = -1; } else { mf_cmp_res = 1; }
+    }
+}
+
+step mf24_parse {
+    fa_exp = 0; fa_sgn = 0; fa_man = 0;
+    mf_exp10 = 0; mf_exp10_neg = 0; mf_has_dot = 0;
+
+    while ((cur_ch >= 48 && cur_ch <= 57) || (cur_ch == 46 && mf_has_dot == 0)) {
+        if (cur_ch == 46) { mf_has_dot = 1; next_char(); }
+        else {
+            mf_dig = cur_ch - 48;
+            if (mf_has_dot == 1) { mf_exp10++; mf_exp10_neg = 1; }
+            if (fa_exp != 0) { fb_exp = 131; fb_sgn = 0; fb_man = $A000; mf24_mul(); }
+            if (mf_dig != 0) {
+                fb_exp = 143; fb_sgn = 0; fb_man = mf_dig;
+                while ((fb_man & $8000) == 0) { fb_man = fb_man << 1; fb_exp--; }
+                mf24_add();
+            }
+            next_char();
+        }
+    }
+    if (cur_ch == 69 || cur_ch == 101) {
+        next_char();
+        mf_exp_neg = 0;
+        if (cur_ch == 45) { mf_exp_neg = 1; next_char(); }
+        else { if (cur_ch == 43) { next_char(); } }
+        mf_s16 = 0;
+        while (cur_ch >= 48 && cur_ch <= 57) {
+            mf_s16 = (mf_s16 << 3) + (mf_s16 << 1) + (cur_ch - 48);
+            next_char();
+        }
+        mf_dig = mf_s16 & 127;
+        if (mf_exp10_neg == mf_exp_neg) { mf_exp10 = mf_exp10 + mf_dig; }
+        else {
+            if (mf_dig >= mf_exp10) { mf_exp10 = mf_dig - mf_exp10; mf_exp10_neg = mf_exp_neg; }
+            else { mf_exp10 = mf_exp10 - mf_dig; }
+        }
+    }
+    while (mf_exp10 > 0 && fa_exp != 0) {
+        fb_exp = 131; fb_sgn = 0; fb_man = $A000;
+        if (mf_exp10_neg == 1) { mf24_div(); } else { mf24_mul(); }
+        mf_exp10--;
+    }
+}
+
+step mf24_print {
+    plcnt = 0;
+    if (fa_exp == 0) { _A = 48; abi_putc(); return; }
+    if (fa_sgn != 0) { _A = 45; abi_putc(); fa_sgn = 0; }
+
+    mf_s16 = 0;
+    while (fa_exp >= 132 || (fa_exp == 131 && fa_man >= $A000)) {
+        fb_exp = 131; fb_sgn = 0; fb_man = $A000;
+        mf24_div();
+        mf_s16++;
+    }
+    while (fa_exp < 128) {
+        fb_exp = 131; fb_sgn = 0; fb_man = $A000;
+        mf24_mul();
+        mf_s16--;
+    }
+
+    plcnt = 5;
+    while (plcnt > 0 && fa_exp != 0) {
+        if (fa_exp < 128) { mf_dig = 0; }
+        else { mf_shift = 143 - fa_exp; mf_dig = (fa_man >> mf_shift) & 15; }
+        _A = mf_dig + 48; abi_putc();
+        if (plcnt == 5) { _A = 46; abi_putc(); }
+        if (mf_dig > 0) {
+            fb_exp = 143; fb_sgn = 0; fb_man = mf_dig;
+            while ((fb_man & $8000) == 0) { fb_man = fb_man << 1; fb_exp--; }
+            mf24_sub();
+        }
+        fb_exp = 131; fb_sgn = 0; fb_man = $A000;
+        mf24_mul();
+        plcnt--;
+    }
+    if (mf_s16 != 0) {
+        _A = 69; abi_putc();
+        if ((mf_s16 & $8000) != 0) { _A = 45; abi_putc(); mf_s16 = 0 - mf_s16; }
+        tmp_val = mf_s16;
+        abi_print_uint();
+    }
+}
+
+step parse_signed_int16 {
+    skip_ws();
+    in_neg_flag = 0;
+    if (cur_ch == 45) { in_neg_flag = 1; next_char(); }
+    else { if (cur_ch == 43) { next_char(); } }
+    mf_s16 = 0;
+    while (cur_ch >= 48 && cur_ch <= 57) {
+        mf_s16 = (mf_s16 << 3) + (mf_s16 << 1) + (cur_ch - 48);
+        next_char();
+    }
+    if (in_neg_flag == 1) { mf_s16 = 0 - mf_s16; }
+}
+
+step parse_signed_mf24 {
+    skip_ws();
+    in_neg_flag = 0;
+    if (cur_ch == 45) { in_neg_flag = 1; next_char(); }
+    else { if (cur_ch == 43) { next_char(); } }
+    mf24_parse();
+    if (in_neg_flag == 1 && fa_exp != 0) { fa_sgn = fa_sgn ^ $80; }
+}
+
+// -----------------------------------------------------------------------------
+// Runtime Initialization (Inherits Host $69/$6A LOMEM & $73/$74 HIMEM)
+// -----------------------------------------------------------------------------
+export step init_system {
+    in_buf_addr = $0200;
+    comp_base   = $0300;
+
+    rodata_addr = *w:$0069;
+    if (rodata_addr == 0) { rodata_addr = $0800; }
+    rodata_ptr   = rodata_addr;
+    rodata_size  = 0;
+    program_addr = rodata_addr;
+    program_size = 0;
+
+    himem_addr = *w:$0073;
+    if (himem_addr == 0) { himem_addr = $BFFF; }
+
+    // Carve 896 B downward workspace tables from HIMEM
+    ws_num_buf    = himem_addr - 8;
+    ws_ipatch_stk = ws_num_buf - 16;
+    ws_for_off    = ws_ipatch_stk - 16;
+    ws_for_pc     = ws_for_off - 16;
+    ws_for_stp_hi = ws_for_pc - 16;
+    ws_for_stp_lo = ws_for_stp_hi - 16;
+    ws_for_lim_hi = ws_for_stp_lo - 16;
+    ws_for_lim_lo = ws_for_lim_hi - 16;
+    ws_for_var    = ws_for_lim_lo - 8;
+    ws_gosub_off  = ws_for_var - 32;
+    ws_gosub_pc   = ws_gosub_off - 32;
+    ws_dfn_pc     = ws_gosub_pc - 16;
+    ws_dfn_ret    = ws_dfn_pc - 8;
+    ws_dfn_param  = ws_dfn_ret - 8;
+    ws_dfn_names  = ws_dfn_param - 48;
+    ws_arr_names  = ws_dfn_names - 96;
+    ws_arr_stride = ws_arr_names - 32;
+    ws_arr_base   = ws_arr_stride - 32;
+    ws_arr_types  = ws_arr_base - 16;
+    ws_var_names  = ws_arr_types - 384;
+    ws_var_types  = ws_var_names - 64;
+    ws_floor      = ws_var_types;
+
+    data_addr     = ws_floor;
+    data_floor    = ws_floor;
+    head_off      = $FFFF;
+    cur_off       = $FFFF;
+    found_off     = $FFFF;
+    line_count    = 0;
+    var_count     = 0;
+    arr_count     = 0;
+    dfn_count     = 0;
+    cur_int_mode  = 0;
+    hdr_flags     = 1;
+    comp_err      = 0;
+    err_line      = 0;
+    ipatch_sp     = 0;
+}
+
+// -----------------------------------------------------------------------------
+// Singly Linked Line Lookup & OP_META Operand Skipper
+// -----------------------------------------------------------------------------
+step find_line_link {
+    wo = 0;
+    has_num   = 0;
+    found_off = $FFFF;
+    if (line_count == 0) { return; }
+
+    wo = head_off;
+    if (cur_off != $FFFF) {
+        scan_line = *w:(program_addr + cur_off);
+        if (target_line >= scan_line) { wo = cur_off; }
+    }
+
+    while (wo != $FFFF) {
+        scan_line = *w:(program_addr + wo);
+        if (scan_line == target_line) { found_off = wo; has_num = 1; return; }
+        if (scan_line > target_line)  { return; }
+        wo = *w:(program_addr + wo + 2);
+    }
+}
+
+step scan_skip_op {
+    so   = *b:(program_addr + scan_pp);
+    meta = 0;
+    scan_pp++;
+    if (so == $FF) { return; }
+    meta = OP_META[so] & $07;
+    if (meta == 7) {
+        meta = *b:(program_addr + scan_pp + 1);
+        scan_pp = scan_pp + 2 + (meta << 1);
+        return;
+    }
+    scan_pp = scan_pp + meta;
+}
+
+step intern_rodata_bytes {
+    if (comp_err != 0) { return; }
+    if (program_size == 0) {
+        if (rodata_ptr + tmp_val + 1 >= data_floor) { comp_err = 4; err_line = cur_line; return; }
+        dst_copy = rodata_ptr;
+        find_i = 0;
+        while (find_i < tmp_val) { *b:rodata_ptr = *b:src_copy; src_copy++; rodata_ptr++; find_i++; }
+        *b:rodata_ptr = 0; rodata_ptr++;
+        rodata_size  = rodata_ptr - rodata_addr;
+        program_addr = rodata_ptr;
+        return;
+    }
+    if (emit_ptr + tmp_val + 1 >= data_floor) { comp_err = 4; err_line = cur_line; return; }
+    dst_copy = emit_ptr;
+    find_i = 0;
+    while (find_i < tmp_val) { *b:emit_ptr = *b:src_copy; src_copy++; emit_ptr++; find_i++; }
+    *b:emit_ptr = 0; emit_ptr++;
+}
+
+// -----------------------------------------------------------------------------
+// Lexer / Scanner + Bit-7 Table Matcher
+// -----------------------------------------------------------------------------
+step next_char {
+    if (src_ptr == 0) { cur_ch = 0; return; }
+    cur_ch = *b:src_ptr;
+    if (cur_ch != 0) { src_ptr++; }
+}
+
+step skip_ws {
+    while (cur_ch == 32 || cur_ch == 9) { next_char(); }
+}
+
+step match_bit7_table {
+    entry_idx = 0;
+    ch_tbl    = 0;
+    while (*b:dst_copy != 0) {
+        src_copy = tok_name_ptr;
+        cmp_i    = 0;
+        tmp_var  = 1;
+        while (1 == 1) {
+            ch_tbl = *b:dst_copy;
+            dst_copy++;
+            if (cmp_i < tok_name_len) {
+                if (*b:src_copy != (ch_tbl & $7F)) { tmp_var = 0; }
+                src_copy++; cmp_i++;
+            } else { tmp_var = 0; }
+            if ((ch_tbl & $80) != 0) { break; }
+        }
+        if (tmp_var == 1 && cmp_i == tok_name_len) { tmp_var = entry_idx; return; }
+        entry_idx++;
+    }
+    tmp_var = 255;
+}
+
+step next_token {
+    skip_ws();
+    if (cur_ch == 0) { tk = 0; return; }
+
+    if ((cur_ch >= 48 && cur_ch <= 57) || cur_ch == 36 || cur_ch == 46) {
+        tok_lo = 0; tok_hi = 0; tok_num_is_fp = 0;
+        if (cur_ch == 36) {
+            next_char();
+            while ((cur_ch >= 48 && cur_ch <= 57) || (cur_ch >= 65 && cur_ch <= 70)) {
+                if (cur_ch >= 65) { tok_lo = (tok_lo << 4) + (cur_ch - 55); }
+                else { tok_lo = (tok_lo << 4) + (cur_ch - 48); }
+                next_char();
+            }
+            tk = 2; return;
+        }
+        if (cur_int_mode == 1) {
+            while (cur_ch >= 48 && cur_ch <= 57) {
+                tok_lo = (tok_lo << 3) + (tok_lo << 1) + (cur_ch - 48);
+                next_char();
+            }
+            if (cur_ch == 46) { next_char(); while (cur_ch >= 48 && cur_ch <= 57) { next_char(); } }
+            tk = 2; return;
+        }
+        ptr_tmp = src_ptr - 1;
+        while (*b:ptr_tmp >= 48 && *b:ptr_tmp <= 57) { ptr_tmp++; }
+        if (*b:ptr_tmp == 46 || *b:ptr_tmp == 69 || *b:ptr_tmp == 101) {
+            tok_num_is_fp = 1; hdr_flags = hdr_flags & $FE;
+            mf24_parse();
+            tok_lo = (fa_sgn << 8) | fa_exp;
+            tok_hi = fa_man;
+            tk = 2; return;
+        }
+        while (cur_ch >= 48 && cur_ch <= 57) {
+            tok_lo = (tok_lo << 3) + (tok_lo << 1) + (cur_ch - 48);
+            next_char();
+        }
+        tk = 2; return;
+    }
+
+    if (cur_ch == 34) {
+        src_copy = src_ptr; tmp_val = 0;
+        next_char();
+        while (cur_ch != 34 && cur_ch != 0) { tmp_val++; next_char(); }
+        if (cur_ch == 34) { next_char(); }
+        intern_rodata_bytes();
+        tok_lo = dst_copy; tok_hi = tmp_val; tk = 4; return;
+    }
+
+    if ((cur_ch >= 65 && cur_ch <= 90) || (cur_ch >= 97 && cur_ch <= 122)) {
+        tok_var_type = cur_int_mode;
+        tok_name_ptr = src_ptr - 1;
+        tok_name_len = 0;
+        while ((cur_ch >= 65 && cur_ch <= 90) || (cur_ch >= 97 && cur_ch <= 122) || (cur_ch >= 48 && cur_ch <= 57) || cur_ch == 95) {
+            tok_name_len++; next_char();
+        }
+        if (cur_ch == 36) { tok_var_type = 2; tok_name_len++; next_char(); }
+        else { if (cur_ch == 37) { tok_var_type = 1; tok_name_len++; next_char(); } }
+
+        dst_copy = a:KW_TABLE; match_bit7_table();
+        if (tmp_var != 255) { tk = tmp_var + 10; return; }
+
+        dst_copy = a:FN_TABLE; match_bit7_table();
+        if (tmp_var != 255) { tk = tmp_var + 50; return; }
+
+        tk = 3; return;
+    }
+
+    if (cur_ch == 43) { next_char(); tk = 40; return; }
+    if (cur_ch == 45) { next_char(); tk = 41; return; }
+    if (cur_ch == 42) { next_char(); tk = 42; return; }
+    if (cur_ch == 47) { next_char(); tk = 43; return; }
+    if (cur_ch == 61) { next_char(); tk = 44; return; }
+    if (cur_ch == 60) { next_char(); tk = 45; return; }
+    if (cur_ch == 62) { next_char(); tk = 46; return; }
+    if (cur_ch == 40) { next_char(); tk = 47; return; }
+    if (cur_ch == 41) { next_char(); tk = 48; return; }
+    if (cur_ch == 44) { next_char(); tk = 49; return; }
+    if (cur_ch == 59) { next_char(); tk = 60; return; }
+    if (cur_ch == 58) { next_char(); tk = 61; return; }
+
+    next_char(); tk = 0;
+}
+
+// -----------------------------------------------------------------------------
+// Shared Symbol Registration (is_2d == 0 -> Scalar Var, is_2d == 1 -> Array)
+// -----------------------------------------------------------------------------
+step find_or_add_sym {
+    cnt = 0;
+    lim = 64;
+    names_base = ws_var_names;
+    types_base = ws_var_types;
+    if (is_2d == 1) {
+        cnt = arr_count; lim = 16;
+        names_base = ws_arr_names; types_base = ws_arr_types;
+    } else {
+        cnt = var_count & 255;
+    }
+    if (cnt >= lim) { comp_err = 4; err_line = cur_line; tmp_var = 0; return; }
+    if (tok_name_len > 5) { comp_err = 3; err_line = cur_line; tmp_var = 0; return; }
+
+    find_i = 0;
+    while (find_i < cnt) {
+        zp_tbl   = names_base + (find_i << 2) + (find_i << 1);
+        src_copy = tok_name_ptr;
+        cmp_i    = 0;
+        tmp_var  = 1;
+        while (cmp_i < tok_name_len) {
+            if (*b:src_copy != *b:(zp_tbl + cmp_i)) { tmp_var = 0; break; }
+            src_copy++; cmp_i++;
+        }
+        if (tmp_var == 1 && *b:(zp_tbl + cmp_i) != 0) { tmp_var = 0; }
+        if (tmp_var == 1) { tmp_var = find_i; return; }
+        find_i++;
+    }
+
+    zp_tbl    = types_base + cnt;
+    *b:zp_tbl = tok_var_type;
+
+    zp_tbl   = names_base + (cnt << 2) + (cnt << 1);
+    src_copy = tok_name_ptr;
+    find_i   = 0;
+    while (find_i < 5 && find_i < tok_name_len) {
+        *b:(zp_tbl + find_i) = *b:src_copy;
+        src_copy++; find_i++;
+    }
+    *b:(zp_tbl + find_i) = 0;
+
+    tmp_var = cnt;
+    if (is_2d == 1) { arr_count++; } else { var_count++; }
+}
+
+// -----------------------------------------------------------------------------
+// Bytecode Emitters & Expression Compiler (Table-Driven Operators)
+// -----------------------------------------------------------------------------
+step emit_b {
+    if (emit_ptr >= data_floor) { comp_err = 4; err_line = cur_line; return; }
+    *b:emit_ptr = cur_op; emit_ptr++;
+}
+step emit_w {
+    if (emit_ptr + 2 >= data_floor) { comp_err = 4; err_line = cur_line; return; }
+    *w:emit_ptr = tmp_val; emit_ptr = emit_ptr + 2;
+}
+
+step emit_coerce_to {
+    if (expr_type == 1 && tmp_var == 0) { cur_op = $0B; emit_b(); expr_type = 0; hdr_flags = hdr_flags & $FE; return; }
+    if (expr_type == 0 && tmp_var == 1) { cur_op = $0C; emit_b(); expr_type = 1; }
+}
+
+step compile_builtin_fn {
+    fnc = 0;
+    fnc = tk - 50;
+    next_token();
+    if (tk == 47) { next_token(); }
+
+    if (fnc == 0) { compile_expr(); if (tk == 48) { next_token(); } cur_op = $29; emit_b(); expr_type = 1; return; }
+    if (fnc == 1 || fnc == 2) {
+        compile_expr(); if (tk == 49) { next_token(); } compile_expr(); tmp_var = 1; emit_coerce_to();
+        if (tk == 48) { next_token(); }
+        cur_op = $29 + fnc; emit_b(); expr_type = 2; return;
+    }
+    if (fnc == 3) {
+        compile_expr(); if (tk == 49) { next_token(); } compile_expr(); tmp_var = 1; emit_coerce_to();
+        if (tk == 49) { next_token(); } compile_expr(); tmp_var = 1; emit_coerce_to();
+        if (tk == 48) { next_token(); }
+        cur_op = $2C; emit_b(); expr_type = 2; return;
+    }
+    if (fnc == 4) { compile_expr(); tmp_var = 1; emit_coerce_to(); if (tk == 48) { next_token(); } cur_op = $2D; emit_b(); expr_type = 2; return; }
+    if (fnc == 5) { compile_expr(); if (tk == 48) { next_token(); } cur_op = $2E; emit_b(); expr_type = 1; return; }
+    if (fnc == 6) {
+        compile_expr(); if (tk == 48) { next_token(); }
+        if (expr_type == 1) { cur_op = $3A; } else { cur_op = $2F; }
+        emit_b(); expr_type = 2; return;
+    }
+    if (fnc == 7) {
+        compile_expr(); if (tk == 48) { next_token(); }
+        cur_op = $30; emit_b();
+        if (cur_int_mode == 1) { cur_op = $0C; emit_b(); expr_type = 1; }
+        else { expr_type = 0; hdr_flags = hdr_flags & $FE; }
+        return;
+    }
+    if (fnc == 8) {
+        compile_expr();
+        if (expr_type == 0) { cur_op = $31; emit_b(); }
+        if (tk == 48) { next_token(); }
+        expr_type = 1; return;
+    }
+    if (fnc == 9) {
+        compile_expr();
+        if (expr_type == 0) { cur_op = $37; } else { cur_op = $32; }
+        emit_b();
+    }
+}
+
+step compile_factor {
+    dim2_factor = 0;
+    fsv = 0;
+    fac_push();
+    if (tk == 2) {
+        cur_op = 1; emit_b();
+        tmp_val = tok_lo; emit_w();
+        tmp_val = tok_hi; emit_w();
+        if (tok_num_is_fp == 1) { expr_type = 0; } else { expr_type = 1; }
+        next_token(); fac_pop(); return;
+    }
+    if (tk == 4) {
+        cur_op = $20; emit_b();
+        tmp_val = tok_lo; emit_w();
+        tmp_val = tok_hi; emit_w();
+        expr_type = 2;
+        next_token(); fac_pop(); return;
+    }
+    if (tk == 33) {
+        next_token();
+        if (tok_name_len > 5) { comp_err = 3; err_line = cur_line; fac_pop(); return; }
+        fsv = 255; idx = 0;
+        while (idx < dfn_count) {
+            zp_tbl = ws_dfn_names + (idx << 2) + (idx << 1);
+            src_copy = tok_name_ptr; cmp_i = 0; tmp_var = 1;
+            while (cmp_i < tok_name_len) {
+                if (*b:src_copy != *b:(zp_tbl + cmp_i)) { tmp_var = 0; break; }
+                src_copy++; cmp_i++;
+            }
+            if (tmp_var == 1 && *b:(zp_tbl + cmp_i) != 0) { tmp_var = 0; }
+            if (tmp_var == 1) { fsv = idx; break; }
+            idx++;
+        }
+        if (fsv == 255) { comp_err = 2; err_line = cur_line; fac_pop(); return; }
+        next_token();
+        if (tk == 47) { next_token(); }
+        compile_expr();
+        zp_tbl  = ws_dfn_param + fsv;
+        tmp_var = *b:(ws_var_types + *b:zp_tbl);
+        emit_coerce_to();
+        if (tk == 48) { next_token(); }
+        cur_op = $43; emit_b();
+        zp_tbl = ws_dfn_param + fsv; cur_op = *b:zp_tbl; emit_b();
+        zp_tbl = ws_dfn_pc + (fsv << 1); tmp_val = *w:zp_tbl; emit_w();
+        zp_tbl = ws_dfn_ret + fsv; expr_type = *b:zp_tbl;
+        fac_pop(); return;
+    }
+    if (tk == 3) {
+        ptr_tmp = src_ptr - 1;
+        while (*b:ptr_tmp == 32) { ptr_tmp++; }
+        if (*b:ptr_tmp == 40) {
+            is_2d = 1; find_or_add_sym(); fsv = tmp_var;
+            next_token(); next_token();
+            compile_expr(); tmp_var = 1; emit_coerce_to();
+            dim2_factor = 0;
+            if (tk == 49) { dim2_factor = 1; next_token(); compile_expr(); tmp_var = 1; emit_coerce_to(); }
+            if (tk == 48) { next_token(); }
+            cur_op = $3F; emit_b(); cur_op = fsv; emit_b(); cur_op = dim2_factor; emit_b();
+            zp_tbl = ws_arr_types + fsv; expr_type = *b:zp_tbl;
+            fac_pop(); return;
+        }
+        is_2d = 0; find_or_add_sym();
+        zp_tbl = ws_var_types + tmp_var; expr_type = *b:zp_tbl;
+        cur_op = 2; emit_b(); cur_op = tmp_var; emit_b();
+        next_token(); fac_pop(); return;
+    }
+    if (tk == 21) {
+        next_token();
+        if (tk == 47) { next_token(); }
+        compile_expr(); tmp_var = 1; emit_coerce_to();
+        if (tk == 48) { next_token(); }
+        cur_op = 3; emit_b(); expr_type = 1; fac_pop(); return;
+    }
+    if (tk >= 50 && tk <= 59) { compile_builtin_fn(); fac_pop(); return; }
+    if (tk == 47) { next_token(); compile_expr(); if (tk == 48) { next_token(); } fac_pop(); return; }
+    comp_err = 2; err_line = cur_line;
+    fac_pop();
+}
+
+step compile_term {
+    lop = 0;
+    llt = 0;
+    lop_push();
+    compile_factor();
+    while (tk == 42 || tk == 43) {
+        lop = tk; llt = expr_type;
+        next_token(); compile_factor();
+        if (llt == 0 || expr_type == 0) {
+            tmp_var = 0; emit_coerce_to();
+            cur_op = TOK_OP_MF24[(lop - 40)]; emit_b();
+            expr_type = 0; hdr_flags = hdr_flags & $FE;
+        } else {
+            cur_op = TOK_OP_I16[(lop - 40)]; emit_b();
+            expr_type = 1;
+        }
+    }
+    lop_pop();
+}
+
+step compile_expr {
+    lop = 0;
+    llt = 0;
+    lop_push();
+    compile_term();
+    while (tk == 40 || tk == 41 || tk == 44 || tk == 45 || tk == 46) {
+        lop = tk; llt = expr_type;
+        next_token(); compile_term();
+        if (llt == 2 || expr_type == 2) {
+            if (lop == 40) { cur_op = $27; emit_b(); expr_type = 2; }
+            if (lop == 44) { cur_op = $28; emit_b(); expr_type = 1; }
+        } else {
+            if (llt == 0 || expr_type == 0) {
+                tmp_var = 0; emit_coerce_to();
+                cur_op = TOK_OP_MF24[(lop - 40)]; emit_b();
+                if (lop >= 44) { expr_type = 1; } else { expr_type = 0; }
+                hdr_flags = hdr_flags & $FE;
+            } else {
+                cur_op = TOK_OP_I16[(lop - 40)]; emit_b();
+                expr_type = 1;
+            }
+        }
+    }
+    lop_pop();
+}
+
+// -----------------------------------------------------------------------------
+// Statement Compiler Handlers (Dispatched via STMT_COMP_VEC)
+// -----------------------------------------------------------------------------
+step cstmt_nop { next_token(); }
+step cstmt_rem { tk = 0; }
+step cstmt_end { cur_op = $FF; emit_b(); next_token(); }
+step cstmt_return { cur_op = $16; emit_b(); next_token(); }
+
+step cstmt_option {
+    next_token();
+    if (*b:tok_name_ptr == 73 && *b:(tok_name_ptr + 1) == 78 && *b:(tok_name_ptr + 2) == 84 && tok_name_len == 3) {
+        cur_int_mode = 1;
+    } else {
+        if (*b:tok_name_ptr == 70 && *b:(tok_name_ptr + 1) == 80 && tok_name_len == 2) {
+            cur_int_mode = 0; hdr_flags = hdr_flags & $FE;
+        } else { comp_err = 2; err_line = cur_line; return; }
+    }
+    next_token();
+}
+
+step cstmt_data {
+    src_copy = src_ptr - 1; tmp_val = 0;
+    while (*b:src_copy != 0 && *b:src_copy != 58) { tmp_val++; src_copy++; }
+    src_copy = src_ptr - 1;
+    intern_rodata_bytes();
+    cur_op = $44; emit_b();
+    tmp_val = dst_copy; emit_w();
+    tmp_val = src_copy - (src_ptr - 1); emit_w();
+    while (tk != 0 && tk != 61) { next_token(); }
+}
+
+step cstmt_read {
+    next_token();
+    while (tk == 3) {
+        is_2d = 0; find_or_add_sym(); idx = tmp_var;
+        zp_tbl = ws_var_types + idx; lhs_type = *b:zp_tbl;
+        if (lhs_type == 2) { cur_op = $3C; }
+        else { if (lhs_type == 1) { cur_op = $3B; } else { cur_op = $1F; hdr_flags = hdr_flags & $FE; } }
+        emit_b(); cur_op = idx; emit_b();
+        next_token(); if (tk == 49) { next_token(); }
+    }
+}
+
+step cstmt_restore {
+    next_token();
+    cur_op = $3D; emit_b();
+    if (tk == 2) { tmp_val = tok_lo; emit_w(); next_token(); }
+    else { tmp_val = $FFFF; emit_w(); }
+}
+
+step cstmt_dim {
+    dim2_dim = 0; ssv = 0;
+    next_token();
+    while (tk == 3) {
+        is_2d = 1; find_or_add_sym(); ssv = tmp_var;
+        next_token(); next_token();
+        compile_expr(); tmp_var = 1; emit_coerce_to();
+        dim2_dim = 0;
+        if (tk == 49) { dim2_dim = 1; next_token(); compile_expr(); tmp_var = 1; emit_coerce_to(); }
+        if (tk == 48) { next_token(); }
+        cur_op = $3E; emit_b(); cur_op = ssv; emit_b(); cur_op = dim2_dim; emit_b();
+        if (tk == 49) { next_token(); }
+    }
+}
+
+step cstmt_on {
+    next_token();
+    compile_expr(); tmp_var = 1; emit_coerce_to();
+    is_2d = 0;
+    if (tk == 13) { is_2d = 1; }
+    next_token();
+    cur_op = $41; emit_b(); cur_op = is_2d; emit_b();
+    patch_ptr = emit_ptr; cur_op = 0; emit_b();
+    lhs_type = 0;
+    while (tk == 2) { tmp_val = tok_lo; emit_w(); lhs_type++; next_token(); if (tk == 49) { next_token(); } }
+    *b:patch_ptr = lhs_type;
+}
+
+step cstmt_def {
+    next_token();
+    if (tk == 33) { next_token(); }
+    if (dfn_count >= 8) { comp_err = 4; err_line = cur_line; return; }
+    if (tok_name_len > 5) { comp_err = 3; err_line = cur_line; return; }
+    zp_tbl = ws_dfn_names + (dfn_count << 2) + (dfn_count << 1);
+    src_copy = tok_name_ptr; cmp_i = 0;
+    while (cmp_i < tok_name_len) { *b:(zp_tbl + cmp_i) = *b:src_copy; src_copy++; cmp_i++; }
+    *b:(zp_tbl + cmp_i) = 0;
+    zp_tbl = ws_dfn_ret + dfn_count; *b:zp_tbl = tok_var_type;
+    next_token(); next_token();
+    is_2d = 0; find_or_add_sym();
+    zp_tbl = ws_dfn_param + dfn_count; *b:zp_tbl = tmp_var;
+    next_token(); next_token(); next_token();
+    cur_op = $42; emit_b();
+    patch_ptr = emit_ptr; tmp_val = 0; emit_w();
+    zp_tbl = ws_dfn_pc + (dfn_count << 1); *w:zp_tbl = emit_ptr - program_addr;
+    dfn_count++;
+    compile_expr();
+    zp_tbl = ws_dfn_ret + (dfn_count - 1);
+    if (*b:zp_tbl != 2) { tmp_var = *b:zp_tbl; emit_coerce_to(); }
+    cur_op = $16; emit_b();
+    *w:patch_ptr = emit_ptr - line_bc_start;
+}
+
+step cstmt_let {
+    dim2_let = 0; ssv = 0; slt = 0;
+    if (tk == 10) { next_token(); }
+    if (tk != 3) { return; }
+    ptr_tmp = src_ptr - 1;
+    while (*b:ptr_tmp == 32) { ptr_tmp++; }
+    if (*b:ptr_tmp == 40) {
+        is_2d = 1; find_or_add_sym(); ssv = tmp_var;
+        zp_tbl = ws_arr_types + tmp_var; slt = *b:zp_tbl;
+        next_token(); next_token();
+        compile_expr(); tmp_var = 1; emit_coerce_to();
+        dim2_let = 0;
+        if (tk == 49) { dim2_let = 1; next_token(); compile_expr(); tmp_var = 1; emit_coerce_to(); }
+        if (tk == 48) { next_token(); }
+        if (tk == 44) { next_token(); }
+        compile_expr();
+        if (slt != 2) { tmp_var = slt; emit_coerce_to(); }
+        cur_op = $40; emit_b(); cur_op = ssv; emit_b(); cur_op = dim2_let; emit_b();
+        return;
+    }
+    is_2d = 0; find_or_add_sym(); ssv = tmp_var;
+    zp_tbl = ws_var_types + tmp_var; slt = *b:zp_tbl;
+    next_token();
+    if (tk == 44) {
+        next_token(); compile_expr();
+        if (slt != 2) { tmp_var = slt; emit_coerce_to(); }
+        cur_op = $10; emit_b(); cur_op = ssv; emit_b();
+    }
+}
+
+step cstmt_print {
+    next_token();
+    while (tk != 0 && tk != 61) {
+        compile_expr();
+        if (expr_type == 2) { cur_op = $33; }
+        else { if (expr_type == 1) { cur_op = $19; } else { cur_op = $1A; } }
+        emit_b();
+        if (tk == 60 || tk == 49) { next_token(); }
+    }
+    cur_op = $1B; emit_b();
+}
+
+step cstmt_goto {
+    next_token();
+    if (tk == 2) { cur_op = $13; emit_b(); tmp_val = tok_lo; emit_w(); next_token(); }
+}
+
+step cstmt_gosub {
+    next_token();
+    if (tk == 2) { cur_op = $15; emit_b(); tmp_val = tok_lo; emit_w(); next_token(); }
+}
+
+step cstmt_if {
+    next_token();
+    compile_expr();
+    if (tk == 16) { next_token(); }
+    if (tk == 2) {
+        cur_op = $14; emit_b(); cur_op = $13; emit_b();
+        tmp_val = tok_lo; emit_w(); next_token(); return;
+    }
+    if (ipatch_sp >= 8) { comp_err = 4; err_line = cur_line; return; }
+    cur_op = $45; emit_b();
+    zp_tbl = ws_ipatch_stk + (ipatch_sp << 1); *w:zp_tbl = emit_ptr - 1;
+    ipatch_sp++;
+    tmp_val = 0; emit_w();
+    if (comp_err != 0) { return; }
+    compile_stmt();
+    if (comp_err != 0) { return; }
+    ipatch_sp--;
+    zp_tbl = ws_ipatch_stk + (ipatch_sp << 1);
+    ptr_tmp = *w:zp_tbl + 1;
+    *w:ptr_tmp = emit_ptr - *w:zp_tbl;
+}
+
+step cstmt_for {
+    ssv = 0; slt = 0;
+    next_token();
+    if (tk != 3) { return; }
+    is_2d = 0; find_or_add_sym(); ssv = tmp_var;
+    zp_tbl = ws_var_types + tmp_var; slt = *b:zp_tbl;
+    next_token();
+    if (tk == 44) { next_token(); }
+    compile_expr(); tmp_var = slt; emit_coerce_to();
+    if (tk == 18) { next_token(); }
+    compile_expr(); tmp_var = slt; emit_coerce_to();
+    if (tk == 25) { next_token(); compile_expr(); tmp_var = slt; emit_coerce_to(); }
+    else {
+        cur_op = 1; emit_b();
+        if (slt == 0) { tmp_val = 128; emit_w(); tmp_val = $8000; emit_w(); }
+        else { tmp_val = 1; emit_w(); tmp_val = 0; emit_w(); }
+    }
+    if (slt == 0) { cur_op = $38; hdr_flags = hdr_flags & $FE; } else { cur_op = $17; }
+    emit_b(); cur_op = ssv; emit_b();
+}
+
+step cstmt_next {
+    next_token();
+    idx = 255; lhs_type = 1;
+    if (tk == 3) {
+        is_2d = 0; find_or_add_sym(); idx = tmp_var;
+        zp_tbl = ws_var_types + idx; lhs_type = *b:zp_tbl;
+        next_token();
+    }
+    if (lhs_type == 0 && idx != 255) { cur_op = $39; } else { cur_op = $18; }
+    emit_b(); cur_op = idx; emit_b();
+}
+
+step cstmt_poke {
+    next_token();
+    compile_expr(); tmp_var = 1; emit_coerce_to();
+    if (tk == 49) { next_token(); }
+    compile_expr(); tmp_var = 1; emit_coerce_to();
+    cur_op = $11; emit_b();
+}
+
+step cstmt_sys {
+    next_token();
+    compile_expr(); tmp_var = 1; emit_coerce_to();
+    cur_op = $12; emit_b();
+}
+
+step cstmt_input {
+    next_token();
+    if (tk == 4) {
+        cur_op = $20; emit_b(); tmp_val = tok_lo; emit_w(); tmp_val = tok_hi; emit_w();
+        cur_op = $33; emit_b(); next_token();
+        if (tk == 60 || tk == 49) { next_token(); }
+    }
+    while (tk == 3) {
+        is_2d = 0; find_or_add_sym(); idx = tmp_var;
+        zp_tbl = ws_var_types + idx; lhs_type = *b:zp_tbl;
+        if (lhs_type == 2) { cur_op = $1E; }
+        else { if (lhs_type == 1) { cur_op = $1D; } else { cur_op = $1C; hdr_flags = hdr_flags & $FE; } }
+        emit_b(); cur_op = idx; emit_b();
+        next_token(); if (tk == 49) { next_token(); }
+    }
+}
+
+step compile_stmt {
+    if (tk == 0)  { return; }
+    if (tk == 61) { next_token(); return; }
+    if (tk == 3)  { cstmt_let(); return; }
+    if (tk >= 10 && tk <= 34) {
+        if (tk == 10) { cstmt_let(); return; }
+        if (tk == 11) { cstmt_print(); return; }
+        if (tk == 12) { cstmt_goto(); return; }
+        if (tk == 13) { cstmt_gosub(); return; }
+        if (tk == 14) { cstmt_return(); return; }
+        if (tk == 15) { cstmt_if(); return; }
+        if (tk == 16) { cstmt_nop(); return; }
+        if (tk == 17) { cstmt_for(); return; }
+        if (tk == 18) { cstmt_nop(); return; }
+        if (tk == 19) { cstmt_next(); return; }
+        if (tk == 20) { cstmt_poke(); return; }
+        if (tk == 21) { cstmt_nop(); return; }
+        if (tk == 22) { cstmt_sys(); return; }
+        if (tk == 23) { cstmt_rem(); return; }
+        if (tk == 24) { cstmt_end(); return; }
+        if (tk == 25) { cstmt_nop(); return; }
+        if (tk == 26) { cstmt_input(); return; }
+        if (tk == 27) { cstmt_data(); return; }
+        if (tk == 28) { cstmt_read(); return; }
+        if (tk == 29) { cstmt_restore(); return; }
+        if (tk == 30) { cstmt_dim(); return; }
+        if (tk == 31) { cstmt_on(); return; }
+        if (tk == 32) { cstmt_def(); return; }
+        if (tk == 33) { cstmt_nop(); return; }
+        if (tk == 34) { cstmt_option(); return; }
+    }
+    comp_err = 1; err_line = cur_line;
+}
+
+// -----------------------------------------------------------------------------
+// Line List Editor (Singly Linked 4-Byte Inline Header: [w:line][w:next])
+// -----------------------------------------------------------------------------
+export step delete_line {
+    po_del = $FFFF;
+    so_del = 0;
+    target_line = _AX;
+    so_del = head_off;
+    while (so_del != $FFFF) {
+        scan_line = *w:(program_addr + so_del);
+        if (scan_line >= target_line) { break; }
+        po_del = so_del;
+        so_del = *w:(program_addr + so_del + 2);
+    }
+    if (so_del == $FFFF || scan_line != target_line) { return; }
+    tmp_lo = *w:(program_addr + so_del + 2);
+    if (po_del != $FFFF) { *w:(program_addr + po_del + 2) = tmp_lo; }
+    else { head_off = tmp_lo; }
+    line_count--;
+}
+
+export step set_line {
+    po_set = $FFFF;
+    so_set = 0;
+    no = 0;
+    cur_line = _AX;
+
+    if (*b:src_ptr == 0) { _AX = cur_line; delete_line(); return; }
+
+    no = program_size;
+    if (program_addr + no + 5 >= data_floor) { comp_err = 4; err_line = cur_line; return; }
+    *w:(program_addr + no)     = cur_line;
+    *w:(program_addr + no + 2) = $FFFF;
+    line_bc_start = program_addr + no + 4;
+    emit_ptr      = line_bc_start;
+
+    next_char();
+    next_token();
+    while (tk != 0) {
+        if (comp_err != 0) { return; }
+        compile_stmt();
+    }
+    if (comp_err != 0) { return; }
+    cur_op = $FF; emit_b();
+    if (comp_err != 0) { return; }
+
+    program_size = emit_ptr - program_addr;
+
+    po_set = $FFFF;
+    so_set = head_off;
+    while (so_set != $FFFF) {
+        scan_line = *w:(program_addr + so_set);
+        if (scan_line >= cur_line) { break; }
+        po_set = so_set;
+        so_set = *w:(program_addr + so_set + 2);
+    }
+    if (so_set != $FFFF && scan_line == cur_line) {
+        *w:(program_addr + no + 2) = *w:(program_addr + so_set + 2);
+        if (po_set != $FFFF) { *w:(program_addr + po_set + 2) = no; }
+        else { head_off = no; }
+        return;
+    }
+    if (line_count >= 1024) { comp_err = 4; err_line = cur_line; return; }
+    *w:(program_addr + no + 2) = so_set;
+    if (po_set != $FFFF) { *w:(program_addr + po_set + 2) = no; }
+    else { head_off = no; }
+    line_count++;
+}
+
+// -----------------------------------------------------------------------------
+// Stream-As-You-Go LIST Decompiler (Driven by OP_META + OP_STR_TABLE)
+// -----------------------------------------------------------------------------
+step dec_emit_name {
+    ni = 0;
+    while (*b:(zp_tbl + ni) != 0) {
+        _A = *b:(zp_tbl + ni); abi_putc();
+        ni++;
+    }
+}
+
+step dec_print_op_str {
+    // in: op -> looks up OP_STR_IDX[op] and prints bit-7 string from OP_STR_TABLE
+    sidx = OP_STR_IDX[op];
+    cur  = 0;
+    if (sidx == 255) { return; }
+    ptr_tmp = a:OP_STR_TABLE;
+    while (cur < sidx) {
+        while ((*b:ptr_tmp & $80) == 0) { ptr_tmp++; }
+        ptr_tmp++;
+        cur++;
+    }
+    abi_puts();
+}
+
+step dec_stream_expr {
+    meta_dse = 0;
+    while (pc < end_pc) {
+        op   = *b:(program_addr + pc);
+        meta_dse = OP_META[op];
+        if (op == $FF || (meta_dse & ($10 | $20)) != 0) { return; }
+
+        pc++;
+        if (op == 1) {
+            acc_lo = *w:(program_addr + pc);
+            acc_hi = *w:(program_addr + pc + 2);
+            pc     = pc + 4;
+            if (acc_hi == 0) { abi_print_sint(); }
+            else { fa_exp = acc_lo & 255; fa_sgn = (acc_lo >> 8) & 255; fa_man = acc_hi; mf24_print(); }
+        } else {
+            if (op == 2) {
+                idx = *b:(program_addr + pc); pc++;
+                zp_tbl = ws_var_names + (idx << 2) + (idx << 1);
+                dec_emit_name();
+            } else {
+                if (op == $20) {
+                    str_a_ptr = *w:(program_addr + pc);
+                    str_a_len = *w:(program_addr + pc + 2);
+                    pc = pc + 4;
+                    _A = 34; abi_putc();
+                    idx = 0;
+                    while (idx < str_a_len) { _A = *b:str_a_ptr; abi_putc(); str_a_ptr++; idx++; }
+                    _A = 34; abi_putc();
+                } else {
+                    if (op == 3) {
+                        dec_print_op_str();
+                        _A = 40; abi_putc(); dec_stream_expr(); _A = 41; abi_putc();
+                    } else {
+                        if ((meta_dse & $08) != 0) { dec_print_op_str(); }
+                        else { pc = pc + (meta_dse & $07); }
+                    }
+                }
+            }
+        }
+
+        // Peek ahead: if next opcode is an infix operator, print & consume immediately
+        if (pc < end_pc) {
+            op   = *b:(program_addr + pc);
+            meta_dse = OP_META[op];
+            if ((meta_dse & $08) != 0) { pc++; dec_print_op_str(); }
+        }
+    }
+}
+
+step decompile_line_bytecode {
+    stmt_end = 0;
+    tail_op  = 0;
+    meta_dlb     = 0;
+    stmt_sep = 0;
+
+    while (pc < end_pc) {
+        op = *b:(program_addr + pc);
+        if (op == $FF) {
+            if (stmt_sep == 0) { op = $45; ptr_tmp = a:OP_STR_TABLE; } // emit REM on empty line
+            if (stmt_sep == 0) {
+                // index 17 in OP_STR_TABLE = "REM"
+                ridx = 0; ptr_tmp = a:OP_STR_TABLE;
+                while (ridx < 17) { while ((*b:ptr_tmp & $80) == 0) { ptr_tmp++; } ptr_tmp++; ridx++; }
+                abi_puts();
+            }
+            pc++; return;
+        }
+
+        // Pre-scan statement to find postfix/prefix action opcode via OP_META flags
+        scan_pp = pc;
+        tail_op = 0;
+        while (scan_pp < end_pc) {
+            tail_op = *b:(program_addr + scan_pp);
+            if (tail_op == $FF) { break; }
+            meta_dlb = OP_META[tail_op];
+            if ((meta_dlb & ($10 | $20)) != 0) { break; }
+            scan_skip_op();
+        }
+        stmt_end = scan_pp;
+
+        if (stmt_sep == 1) { _A = 32; abi_putc(); _A = 58; abi_putc(); _A = 32; abi_putc(); }
+        stmt_sep = 1;
+
+        if (tail_op == $13 || tail_op == $15) {
+            op = tail_op; pc++;
+            target_line = *w:(program_addr + pc); pc = pc + 2;
+            dec_print_op_str();
+            tmp_val = target_line; abi_print_uint();
+        } else {
+            if (tail_op == $16) { op = tail_op; pc++; dec_print_op_str(); }
+            else {
+                if (tail_op == $18 || tail_op == $39) {
+                    op = tail_op; pc++; idx = *b:(program_addr + pc); pc++;
+                    dec_print_op_str();
+                    if (idx != 255) {
+                        _A = 32; abi_putc();
+                        zp_tbl = ws_var_names + (idx << 2) + (idx << 1);
+                        dec_emit_name();
+                    }
+                } else {
+                    if (tail_op == $44) {
+                        pc++; ptr_tmp = *w:(program_addr + pc); pc = pc + 4;
+                        while (*b:ptr_tmp != 0) { _A = *b:ptr_tmp; abi_putc(); ptr_tmp++; }
+                    } else {
+                        if (tail_op == $10) {
+                            idx = *b:(program_addr + stmt_end + 1);
+                            zp_tbl = ws_var_names + (idx << 2) + (idx << 1);
+                            dec_emit_name();
+                            _A = 32; abi_putc(); _A = 61; abi_putc(); _A = 32; abi_putc();
+                            dec_stream_expr();
+                            pc = stmt_end + 2;
+                        } else {
+                            if (tail_op == $19 || tail_op == $1A || tail_op == $33) {
+                                op = tail_op; dec_print_op_str();
+                                dec_stream_expr();
+                                pc = stmt_end + 1;
+                                if (pc < end_pc && *b:(program_addr + pc) == $1B) { pc++; }
+                            } else {
+                                if (tail_op == $1B) { op = tail_op; pc++; dec_print_op_str(); }
+                                else {
+                                    if (tail_op == $14 || tail_op == $45) {
+                                        op = tail_op; dec_print_op_str();
+                                        dec_stream_expr();
+                                        // index 16 in OP_STR_TABLE = " THEN "
+                                        tidx = 0; ptr_tmp = a:OP_STR_TABLE;
+                                        while (tidx < 16) { while ((*b:ptr_tmp & $80) == 0) { ptr_tmp++; } ptr_tmp++; tidx++; }
+                                        abi_puts();
+                                        if (tail_op == $14) {
+                                            target_line = *w:(program_addr + stmt_end + 2);
+                                            tmp_val = target_line; abi_print_uint();
+                                            pc = stmt_end + 4;
+                                        } else {
+                                            dec_sv_end = end_pc;
+                                            end_pc = stmt_end + *w:(program_addr + stmt_end + 1);
+                                            pc = stmt_end + 3;
+                                            decompile_line_bytecode();
+                                            pc = end_pc; end_pc = dec_sv_end; stmt_sep = 1;
+                                        }
+                                    } else {
+                                        if (tail_op == $17 || tail_op == $38) {
+                                            op = tail_op; idx = *b:(program_addr + stmt_end + 1);
+                                            dec_print_op_str();
+                                            zp_tbl = ws_var_names + (idx << 2) + (idx << 1);
+                                            dec_emit_name();
+                                            _A = 32; abi_putc(); _A = 61; abi_putc(); _A = 32; abi_putc();
+                                            dec_stream_expr();
+                                            pc = stmt_end + 2;
+                                        } else {
+                                            if (tail_op == $3E) {
+                                                op = tail_op; idx = *b:(program_addr + stmt_end + 1);
+                                                dec_print_op_str();
+                                                zp_tbl = ws_arr_names + (idx << 2) + (idx << 1);
+                                                dec_emit_name();
+                                                _A = 40; abi_putc(); dec_stream_expr(); _A = 41; abi_putc();
+                                                pc = stmt_end + 3;
+                                            } else {
+                                                scan_pp = pc; scan_skip_op(); pc = scan_pp;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export step list_program {
+    co = 0;
+    co = head_off;
+    while (co != $FFFF) {
+        tmp_val = *w:(program_addr + co);
+        abi_print_uint();
+        _A = 32; abi_putc();
+
+        pc      = co + 4;
+        scan_pp = pc;
+        while (*b:(program_addr + scan_pp) != $FF) { scan_skip_op(); }
+        end_pc = scan_pp + 1;
+        decompile_line_bytecode();
+
+        _A = 13; abi_putc();
+        co = *w:(program_addr + co + 2);
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pass 3: Paired-Word Stack Helpers & Vector-Dispatched VM Opcode Handlers
+// -----------------------------------------------------------------------------
+step push_pair {
+    if (eval_sp - 4 <= (program_addr + program_size)) {
+        ptr_tmp = a:ERR_NO_MEM; abi_puts(); _A = 13; abi_putc();
+        halted = 1; return;
+    }
+    eval_sp = eval_sp - 2; *w:eval_sp = acc_hi;
+    eval_sp = eval_sp - 2; *w:eval_sp = acc_lo;
+}
+
+step pop_pair {
+    acc_lo = *w:eval_sp; eval_sp = eval_sp + 2;
+    acc_hi = *w:eval_sp; eval_sp = eval_sp + 2;
+}
+
+step pop_i16_ab {
+    pop_pair(); rhs_lo = acc_lo;
+    pop_pair();
+}
+
+step pop_mf24_ab {
+    pop_pair();
+    fb_exp = acc_lo & 255; fb_sgn = (acc_lo >> 8) & 255; fb_man = acc_hi;
+    pop_pair();
+    fa_exp = acc_lo & 255; fa_sgn = (acc_lo >> 8) & 255; fa_man = acc_hi;
+}
+
+step push_mf24_a {
+    acc_lo = (fa_sgn << 8) | fa_exp;
+    acc_hi = fa_man;
+    push_pair();
+}
+
+step alloc_str_bytes {
+    ptr_tmp      = str_pool_ptr;
+    str_pool_ptr = str_pool_ptr + tmp_val;
+    if (str_pool_ptr >= (str_pool_addr + str_pool_size)) {
+        str_pool_ptr = str_pool_addr;
+        ptr_tmp      = str_pool_ptr;
+        str_pool_ptr = str_pool_ptr + tmp_val;
+    }
+}
+
+// Individual VM Opcode Steps (Dispatched via OP_EXEC_VEC)
+step op_nop {}
+step op_push_imm { acc_lo = *w:(program_addr + pc); acc_hi = *w:(program_addr + pc + 2); pc = pc + 4; push_pair(); }
+step op_push_var { idx = *b:(program_addr + pc); pc++; ptr_tmp = data_addr + (idx << 2); acc_lo = *w:ptr_tmp; acc_hi = *w:(ptr_tmp + 2); push_pair(); }
+step op_peek { pop_pair(); acc_lo = *b:acc_lo; acc_hi = 0; push_pair(); }
+step op_add_i16 { pop_i16_ab(); acc_lo = acc_lo + rhs_lo; acc_hi = 0; push_pair(); }
+step op_sub_i16 { pop_i16_ab(); acc_lo = acc_lo - rhs_lo; acc_hi = 0; push_pair(); }
+step op_mul_i16 { pop_i16_ab(); acc_lo = acc_lo * rhs_lo; acc_hi = 0; push_pair(); }
+step op_div_i16 { pop_i16_ab(); if (rhs_lo != 0) { acc_lo = acc_lo / rhs_lo; } acc_hi = 0; push_pair(); }
+step op_eq_i16  { pop_i16_ab(); acc_lo = (acc_lo == rhs_lo); acc_hi = 0; push_pair(); }
+step op_lt_i16  { pop_pair(); s_rhs = acc_lo ^ $8000; pop_pair(); s_lhs = acc_lo ^ $8000; acc_lo = (s_lhs < s_rhs); acc_hi = 0; push_pair(); }
+step op_gt_i16  { pop_pair(); s_rhs = acc_lo ^ $8000; pop_pair(); s_lhs = acc_lo ^ $8000; acc_lo = (s_lhs > s_rhs); acc_hi = 0; push_pair(); }
+step op_i16_to_mf24 { pop_pair(); mf_s16 = acc_lo; mf24_from_int(); push_mf24_a(); }
+step op_mf24_to_i16 { pop_pair(); fa_exp = acc_lo & 255; fa_sgn = (acc_lo >> 8) & 255; fa_man = acc_hi; mf24_to_int(); acc_lo = mf_s16; acc_hi = 0; push_pair(); }
+step op_store_var { idx = *b:(program_addr + pc); pc++; pop_pair(); ptr_tmp = data_addr + (idx << 2); *w:ptr_tmp = acc_lo; *w:(ptr_tmp + 2) = acc_hi; }
+step op_poke { pop_pair(); rhs_lo = acc_lo & 255; pop_pair(); *b:acc_lo = rhs_lo; }
+step op_sys { pop_pair(); abi_sys_call(); }
+
+step op_goto {
+    target_line = *w:(program_addr + pc); pc = pc + 2;
+    find_line_link();
+    if (has_num == 0) { ptr_tmp = a:ERR_NO_LINE; abi_puts(); _A = 13; abi_putc(); halted = 1; }
+    else { cur_off = found_off; pc = cur_off + 4; }
+}
+
+step op_if_line { pop_pair(); if (acc_lo == 0 && acc_hi == 0) { pc = pc + 3; } }
+
+step op_gosub {
+    target_line = *w:(program_addr + pc); pc = pc + 2;
+    find_line_link();
+    if (has_num == 0) { ptr_tmp = a:ERR_NO_LINE; abi_puts(); _A = 13; abi_putc(); halted = 1; }
+    else {
+        if (gosub_sp < 16) {
+            zp_tbl = ws_gosub_pc + (gosub_sp << 1);  *w:zp_tbl = pc;
+            zp_tbl = ws_gosub_off + (gosub_sp << 1); *w:zp_tbl = cur_off;
+            gosub_sp++;
+        }
+        cur_off = found_off; pc = cur_off + 4;
+    }
+}
+
+step op_return {
+    if (gosub_sp > 0) {
+        gosub_sp--;
+        zp_tbl = ws_gosub_pc + (gosub_sp << 1);  pc = *w:zp_tbl;
+        zp_tbl = ws_gosub_off + (gosub_sp << 1); cur_off = *w:zp_tbl;
+    } else { halted = 1; }
+}
+
+step op_for_i16 {
+    idx = *b:(program_addr + pc); pc++;
+    pop_pair(); tmp_lo = acc_lo; pop_pair(); rhs_lo = acc_lo; pop_pair();
+    ptr_tmp = data_addr + (idx << 2); *w:ptr_tmp = acc_lo; *w:(ptr_tmp + 2) = 0;
+    if (for_sp < 8) {
+        zp_tbl = ws_for_var + for_sp; *b:zp_tbl = idx;
+        zp_tbl = ws_for_lim_lo + (for_sp << 1); *w:zp_tbl = rhs_lo;
+        zp_tbl = ws_for_lim_hi + (for_sp << 1); *w:zp_tbl = 0;
+        zp_tbl = ws_for_stp_lo + (for_sp << 1); *w:zp_tbl = tmp_lo;
+        zp_tbl = ws_for_stp_hi + (for_sp << 1); *w:zp_tbl = 0;
+        zp_tbl = ws_for_pc + (for_sp << 1); *w:zp_tbl = pc;
+        zp_tbl = ws_for_off + (for_sp << 1); *w:zp_tbl = cur_off;
+        for_sp++;
+    }
+}
+
+step op_next_i16 {
+    pc++;
+    if (for_sp > 0) {
+        idx = for_sp - 1;
+        zp_tbl = ws_for_var + idx; tmp_var = *b:zp_tbl;
+        ptr_tmp = data_addr + (tmp_var << 2);
+        zp_tbl = ws_for_stp_lo + (idx << 1);
+        s_lhs = *w:ptr_tmp + *w:zp_tbl; *w:ptr_tmp = s_lhs;
+        zp_tbl = ws_for_lim_lo + (idx << 1); s_rhs = *w:zp_tbl ^ $8000;
+        if ((s_lhs ^ $8000) <= s_rhs) {
+            zp_tbl = ws_for_pc + (idx << 1); pc = *w:zp_tbl;
+            zp_tbl = ws_for_off + (idx << 1); cur_off = *w:zp_tbl;
+        } else { for_sp--; }
+    }
+}
+
+step op_print_i16 { pop_pair(); abi_print_sint(); }
+step op_print_mf24 { pop_pair(); fa_exp = acc_lo & 255; fa_sgn = (acc_lo >> 8) & 255; fa_man = acc_hi; mf24_print(); }
+step op_print_nl { _A = 13; abi_putc(); }
+
+step op_input_mf24 {
+    idx = *b:(program_addr + pc); pc++; abi_getline();
+    src_ptr = in_buf_addr; next_char(); parse_signed_mf24();
+    ptr_tmp = data_addr + (idx << 2); *w:ptr_tmp = (fa_sgn << 8) | fa_exp; *w:(ptr_tmp + 2) = fa_man;
+}
+
+step op_input_i16 {
+    idx = *b:(program_addr + pc); pc++; abi_getline();
+    src_ptr = in_buf_addr; next_char(); parse_signed_int16();
+    ptr_tmp = data_addr + (idx << 2); *w:ptr_tmp = mf_s16; *w:(ptr_tmp + 2) = 0;
+}
+
+step op_input_str {
+    idx = *b:(program_addr + pc); pc++; abi_getline();
+    src_copy = in_buf_addr; tmp_val = 0;
+    while (*b:src_copy != 0 && *b:src_copy != 10 && *b:src_copy != 13) { tmp_val++; src_copy++; }
+    alloc_str_bytes();
+    dst_copy = ptr_tmp; src_copy = in_buf_addr; rhs_lo = 0;
+    while (rhs_lo < tmp_val) { *b:dst_copy = *b:src_copy; src_copy++; dst_copy++; rhs_lo++; }
+    ptr_tmp = data_addr + (idx << 2); *w:ptr_tmp = dst_copy - tmp_val; *w:(ptr_tmp + 2) = tmp_val;
+}
+
+step op_read_prep {
+    while (data_read_ptr < rodata_ptr) {
+        if (*b:data_read_ptr == 0 || *b:data_read_ptr == 32 || *b:data_read_ptr == 44) { data_read_ptr++; }
+        else {
+            if (*b:data_read_ptr == 68 && *b:(data_read_ptr + 1) == 65 && *b:(data_read_ptr + 2) == 84 && *b:(data_read_ptr + 3) == 65) {
+                data_read_ptr = data_read_ptr + 4;
+            } else { break; }
+        }
+    }
+    src_ptr = data_read_ptr; next_char();
+}
+
+step op_read_finish {
+    data_read_ptr = src_ptr - 1;
+    if (cur_ch == 0) { data_read_ptr = src_ptr; }
+}
+
+step op_read_mf24 {
+    idx = *b:(program_addr + pc); pc++; op_read_prep(); parse_signed_mf24();
+    ptr_tmp = data_addr + (idx << 2); *w:ptr_tmp = (fa_sgn << 8) | fa_exp; *w:(ptr_tmp + 2) = fa_man;
+    op_read_finish();
+}
+
+step op_read_i16 {
+    idx = *b:(program_addr + pc); pc++; op_read_prep(); parse_signed_int16();
+    ptr_tmp = data_addr + (idx << 2); *w:ptr_tmp = mf_s16; *w:(ptr_tmp + 2) = 0;
+    op_read_finish();
+}
+
+step op_read_str {
+    idx = *b:(program_addr + pc); pc++; op_read_prep();
+    if (cur_ch == 34) {
+        str_a_ptr = src_ptr; str_a_len = 0; next_char();
+        while (cur_ch != 34 && cur_ch != 0) { str_a_len++; next_char(); }
+        if (cur_ch == 34) { next_char(); }
+    } else {
+        str_a_ptr = src_ptr - 1; str_a_len = 0;
+        while (cur_ch != 44 && cur_ch != 0) { str_a_len++; next_char(); }
+    }
+    ptr_tmp = data_addr + (idx << 2); *w:ptr_tmp = str_a_ptr; *w:(ptr_tmp + 2) = str_a_len;
+    op_read_finish();
+}
+
+step op_push_str { acc_lo = *w:(program_addr + pc); acc_hi = *w:(program_addr + pc + 2); pc = pc + 4; push_pair(); }
+step op_add_mf24 { pop_mf24_ab(); mf24_add(); push_mf24_a(); }
+step op_sub_mf24 { pop_mf24_ab(); mf24_sub(); push_mf24_a(); }
+step op_mul_mf24 { pop_mf24_ab(); mf24_mul(); push_mf24_a(); }
+step op_div_mf24 { pop_mf24_ab(); mf24_div(); push_mf24_a(); }
+
+step op_str_cat {
+    pop_pair(); str_b_ptr = acc_lo; str_b_len = acc_hi;
+    pop_pair(); str_a_ptr = acc_lo; str_a_len = acc_hi;
+    tmp_val = str_a_len + str_b_len; alloc_str_bytes();
+    dst_copy = ptr_tmp; src_copy = str_a_ptr; idx = 0;
+    while (idx < str_a_len) { *b:dst_copy = *b:src_copy; src_copy++; dst_copy++; idx++; }
+    src_copy = str_b_ptr; idx = 0;
+    while (idx < str_b_len) { *b:dst_copy = *b:src_copy; src_copy++; dst_copy++; idx++; }
+    acc_lo = ptr_tmp; acc_hi = tmp_val; push_pair();
+}
+
+step op_str_eq {
+    pop_pair(); str_b_ptr = acc_lo; str_b_len = acc_hi;
+    pop_pair(); str_a_ptr = acc_lo; str_a_len = acc_hi;
+    if (str_a_len != str_b_len) { acc_lo = 0; }
+    else {
+        idx = 0; acc_lo = 1;
+        while (idx < str_a_len) { if (*b:str_a_ptr != *b:str_b_ptr) { acc_lo = 0; } str_a_ptr++; str_b_ptr++; idx++; }
+    }
+    acc_hi = 0; push_pair();
+}
+
+step op_fn_len { pop_pair(); acc_lo = acc_hi; acc_hi = 0; push_pair(); }
+step op_fn_left { pop_pair(); rhs_lo = acc_lo; pop_pair(); if (rhs_lo < acc_hi) { acc_hi = rhs_lo; } push_pair(); }
+step op_fn_right { pop_pair(); rhs_lo = acc_lo; pop_pair(); if (rhs_lo < acc_hi) { acc_lo = acc_lo + (acc_hi - rhs_lo); acc_hi = rhs_lo; } push_pair(); }
+
+step op_fn_mid {
+    pop_pair(); rhs_lo = acc_lo; pop_pair(); tmp_lo = acc_lo; pop_pair();
+    if (tmp_lo > 0) { tmp_lo--; }
+    if (tmp_lo >= acc_hi) { acc_hi = 0; }
+    else { acc_lo = acc_lo + tmp_lo; acc_hi = acc_hi - tmp_lo; if (rhs_lo < acc_hi) { acc_hi = rhs_lo; } }
+    push_pair();
+}
+
+step op_fn_chr { pop_pair(); tmp_lo = acc_lo & 255; tmp_val = 1; alloc_str_bytes(); *b:ptr_tmp = tmp_lo; acc_lo = ptr_tmp; acc_hi = 1; push_pair(); }
+step op_fn_asc { pop_pair(); if (acc_hi == 0) { acc_lo = 0; } else { acc_lo = *b:acc_lo; } acc_hi = 0; push_pair(); }
+
+step op_fn_str_mf24 {
+    pop_pair(); fa_exp = acc_lo & 255; fa_sgn = (acc_lo >> 8) & 255; fa_man = acc_hi;
+    tmp_val = 16; alloc_str_bytes();
+    out_buf_start = ptr_tmp; out_buf_ptr = ptr_tmp; mf24_print();
+    acc_hi = out_buf_ptr - out_buf_start; acc_lo = out_buf_start; out_buf_ptr = 0; push_pair();
+}
+
+step op_fn_val {
+    pop_pair(); str_a_ptr = acc_lo; str_a_len = acc_hi;
+    if (str_a_len > 63) { str_a_len = 63; }
+    src_copy = str_a_ptr; dst_copy = in_buf_addr; idx = 0;
+    while (idx < str_a_len) { *b:dst_copy = *b:src_copy; src_copy++; dst_copy++; idx++; }
+    *b:dst_copy = 0; src_ptr = in_buf_addr; next_char(); parse_signed_mf24(); push_mf24_a();
+}
+
+step op_fn_int { pop_pair(); fa_exp = acc_lo & 255; fa_sgn = (acc_lo >> 8) & 255; fa_man = acc_hi; mf24_to_int(); acc_lo = mf_s16; acc_hi = 0; push_pair(); }
+step op_fn_abs_i16 { pop_pair(); s_lhs = acc_lo; if ((s_lhs & $8000) != 0) { s_lhs = 0 - s_lhs; } acc_lo = s_lhs; acc_hi = 0; push_pair(); }
+
+step op_print_str {
+    pop_pair(); str_a_ptr = acc_lo; str_a_len = acc_hi; idx = 0;
+    while (idx < str_a_len) { _A = *b:str_a_ptr; abi_putc(); str_a_ptr++; idx++; }
+}
+
+step op_eq_mf24 { pop_mf24_ab(); mf24_cmp(); acc_lo = (mf_cmp_res == 0);  acc_hi = 0; push_pair(); }
+step op_lt_mf24 { pop_mf24_ab(); mf24_cmp(); acc_lo = (mf_cmp_res == -1); acc_hi = 0; push_pair(); }
+step op_gt_mf24 { pop_mf24_ab(); mf24_cmp(); acc_lo = (mf_cmp_res == 1);  acc_hi = 0; push_pair(); }
+step op_abs_mf24 { pop_pair(); acc_lo = acc_lo & 255; push_pair(); }
+
+step op_for_mf24 {
+    idx = *b:(program_addr + pc); pc++;
+    pop_pair(); tmp_lo = acc_lo; tmp_hi = acc_hi;
+    pop_pair(); rhs_lo = acc_lo; rhs_hi = acc_hi;
+    pop_pair();
+    ptr_tmp = data_addr + (idx << 2); *w:ptr_tmp = acc_lo; *w:(ptr_tmp + 2) = acc_hi;
+    if (for_sp < 8) {
+        zp_tbl = ws_for_var + for_sp; *b:zp_tbl = idx;
+        zp_tbl = ws_for_lim_lo + (for_sp << 1); *w:zp_tbl = rhs_lo;
+        zp_tbl = ws_for_lim_hi + (for_sp << 1); *w:zp_tbl = rhs_hi;
+        zp_tbl = ws_for_stp_lo + (for_sp << 1); *w:zp_tbl = tmp_lo;
+        zp_tbl = ws_for_stp_hi + (for_sp << 1); *w:zp_tbl = tmp_hi;
+        zp_tbl = ws_for_pc + (for_sp << 1); *w:zp_tbl = pc;
+        zp_tbl = ws_for_off + (for_sp << 1); *w:zp_tbl = cur_off;
+        for_sp++;
+    }
+}
+
+step op_next_mf24 {
+    pc++;
+    if (for_sp > 0) {
+        idx = for_sp - 1;
+        zp_tbl = ws_for_var + idx; tmp_var = *b:zp_tbl;
+        ptr_tmp = data_addr + (tmp_var << 2);
+        acc_lo = *w:ptr_tmp; acc_hi = *w:(ptr_tmp + 2);
+        fa_exp = acc_lo & 255; fa_sgn = (acc_lo >> 8) & 255; fa_man = acc_hi;
+        zp_tbl = ws_for_stp_lo + (idx << 1); fb_exp = *w:zp_tbl & 255; fb_sgn = (*w:zp_tbl >> 8) & 255;
+        zp_tbl = ws_for_stp_hi + (idx << 1); fb_man = *w:zp_tbl;
+        mf24_add();
+        ptr_tmp = data_addr + (tmp_var << 2); *w:ptr_tmp = (fa_sgn << 8) | fa_exp; *w:(ptr_tmp + 2) = fa_man;
+        zp_tbl = ws_for_lim_lo + (idx << 1); fb_exp = *w:zp_tbl & 255; fb_sgn = (*w:zp_tbl >> 8) & 255;
+        zp_tbl = ws_for_lim_hi + (idx << 1); fb_man = *w:zp_tbl;
+        mf24_cmp();
+        if (mf_cmp_res != 1) {
+            zp_tbl = ws_for_pc + (idx << 1); pc = *w:zp_tbl;
+            zp_tbl = ws_for_off + (idx << 1); cur_off = *w:zp_tbl;
+        } else { for_sp--; }
+    }
+}
+
+step op_fn_str_i16 {
+    pop_pair(); tmp_val = 8; alloc_str_bytes();
+    out_buf_start = ptr_tmp; out_buf_ptr = ptr_tmp; abi_print_sint();
+    acc_hi = out_buf_ptr - out_buf_start; acc_lo = out_buf_start; out_buf_ptr = 0; push_pair();
+}
+
+step op_restore {
+    rw = 0;
+    tmp_val = *w:(program_addr + pc); pc = pc + 2;
+    if (tmp_val == $FFFF) { data_read_ptr = rodata_addr; return; }
+    target_line = tmp_val; rw = head_off;
+    while (rw != $FFFF) {
+        scan_line = *w:(program_addr + rw);
+        if (scan_line >= target_line) { break; }
+        rw = *w:(program_addr + rw + 2);
+    }
+    has_num = 0; dst_copy = rodata_addr;
+    while (rw != $FFFF) {
+        scan_pp = rw + 4;
+        while (*b:(program_addr + scan_pp) != $FF) {
+            if (*b:(program_addr + scan_pp) == $44) { dst_copy = *w:(program_addr + scan_pp + 1); has_num = 1; break; }
+            scan_skip_op();
+        }
+        if (has_num == 1) { break; }
+        rw = *w:(program_addr + rw + 2);
+    }
+    data_read_ptr = dst_copy;
+}
+
+step op_dim_alloc {
+    idx = *b:(program_addr + pc); pc++;
+    is_2d = *b:(program_addr + pc); pc++;
+    if (is_2d == 1) {
+        pop_pair(); rhs_lo = acc_lo + 1; pop_pair(); acc_lo = acc_lo + 1;
+        zp_tbl = ws_arr_stride + (idx << 1); *w:zp_tbl = rhs_lo;
+        tmp_val = (acc_lo * rhs_lo) << 2;
+    } else {
+        pop_pair(); acc_lo = acc_lo + 1;
+        zp_tbl = ws_arr_stride + (idx << 1); *w:zp_tbl = 0;
+        tmp_val = acc_lo << 2;
+    }
+    if (arr_pool_ptr - tmp_val - str_pool_size <= (program_addr + program_size)) {
+        ptr_tmp = a:ERR_NO_MEM; abi_puts(); _A = 13; abi_putc(); halted = 1; return;
+    }
+    arr_pool_ptr = arr_pool_ptr - tmp_val;
+    zp_tbl = ws_arr_base + (idx << 1); *w:zp_tbl = arr_pool_ptr;
+    dst_copy = arr_pool_ptr; ptr_tmp = arr_pool_ptr + tmp_val;
+    while (dst_copy < ptr_tmp) { *b:dst_copy = 0; dst_copy++; }
+    str_pool_addr = arr_pool_ptr - str_pool_size;
+    str_pool_ptr = str_pool_addr; eval_sp = str_pool_addr; data_floor = str_pool_addr;
+}
+
+step op_arr_addr {
+    idx = *b:(program_addr + pc); pc++;
+    is_2d = *b:(program_addr + pc); pc++;
+    if (is_2d == 1) {
+        pop_pair(); rhs_lo = acc_lo; pop_pair();
+        zp_tbl = ws_arr_stride + (idx << 1);
+        tmp_val = (acc_lo * *w:zp_tbl) + rhs_lo;
+    } else { pop_pair(); tmp_val = acc_lo; }
+    zp_tbl = ws_arr_base + (idx << 1);
+    ptr_tmp = *w:zp_tbl + (tmp_val << 2);
+}
+
+step op_arr_load {
+    op_arr_addr();
+    acc_lo = *w:ptr_tmp; acc_hi = *w:(ptr_tmp + 2); push_pair();
+}
+
+step op_arr_store {
+    idx = *b:(program_addr + pc); pc++;
+    is_2d = *b:(program_addr + pc); pc++;
+    pop_pair(); tmp_lo = acc_lo; tmp_hi = acc_hi;
+    if (is_2d == 1) {
+        pop_pair(); rhs_lo = acc_lo; pop_pair();
+        zp_tbl = ws_arr_stride + (idx << 1);
+        tmp_val = (acc_lo * *w:zp_tbl) + rhs_lo;
+    } else { pop_pair(); tmp_val = acc_lo; }
+    zp_tbl = ws_arr_base + (idx << 1);
+    ptr_tmp = *w:zp_tbl + (tmp_val << 2);
+    *w:ptr_tmp = tmp_lo; *w:(ptr_tmp + 2) = tmp_hi;
+}
+
+step op_on_branch {
+    is_2d = *b:(program_addr + pc); pc++;
+    rhs_lo = *b:(program_addr + pc); pc++;
+    pop_pair();
+    if (acc_lo >= 1 && acc_lo <= rhs_lo) {
+        target_line = *w:(program_addr + pc + ((acc_lo - 1) << 1));
+        pc = pc + (rhs_lo << 1);
+        find_line_link();
+        if (has_num == 0) { ptr_tmp = a:ERR_NO_LINE; abi_puts(); _A = 13; abi_putc(); halted = 1; }
+        else {
+            if (is_2d == 1 && gosub_sp < 16) {
+                zp_tbl = ws_gosub_pc + (gosub_sp << 1); *w:zp_tbl = pc;
+                zp_tbl = ws_gosub_off + (gosub_sp << 1); *w:zp_tbl = cur_off;
+                gosub_sp++;
+            }
+            cur_off = found_off; pc = cur_off + 4;
+        }
+    } else { pc = pc + (rhs_lo << 1); }
+}
+
+step op_def_skip { pc = (pc - 1) + *w:(program_addr + pc); }
+step op_data_block { pc = pc + 4; }
+step op_if_inline { pop_pair(); if (acc_lo == 0 && acc_hi == 0) { pc = (pc - 1) + *w:(program_addr + pc); } else { pc = pc + 2; } }
+
+step op_fn_call {
+    idx = *b:(program_addr + pc); pc++;
+    tmp_val = *w:(program_addr + pc); pc = pc + 2;
+    pop_pair();
+    ptr_tmp = data_addr + (idx << 2); *w:ptr_tmp = acc_lo; *w:(ptr_tmp + 2) = acc_hi;
+    if (gosub_sp < 16) {
+        zp_tbl = ws_gosub_pc + (gosub_sp << 1); *w:zp_tbl = pc;
+        zp_tbl = ws_gosub_off + (gosub_sp << 1); *w:zp_tbl = cur_off;
+        gosub_sp++;
+    }
+    pc = tmp_val;
+}
+
+// -----------------------------------------------------------------------------
+// Pass 3 Execution Loop (Zero-Branch Vector Dispatch via OP_EXEC_VEC)
+// -----------------------------------------------------------------------------
+step pass3_execute {
+    if (line_count == 0) { return 0; }
+
+    data_size     = var_count << 2;
+    data_addr     = ws_floor - data_size;
+    arr_pool_ptr  = data_addr;
+    str_pool_addr = arr_pool_ptr - str_pool_size;
+    str_pool_ptr  = str_pool_addr;
+    eval_sp       = str_pool_addr;
+    data_floor    = str_pool_addr;
+
+    if (data_floor <= (program_addr + program_size)) {
+        ptr_tmp = a:ERR_NO_MEM; abi_puts(); _A = 13; abi_putc();
+        return 0;
+    }
+
+    ptr_tmp = data_addr;
+    tmp_val = data_addr + data_size;
+    while (ptr_tmp < tmp_val) { *b:ptr_tmp = 0; ptr_tmp++; }
+
+    cur_off       = head_off;
+    pc            = cur_off + 4;
+    data_read_ptr = rodata_addr;
+    gosub_sp      = 0;
+    for_sp        = 0;
+    halted        = 0;
+    cycles        = 0;
+
+    while (halted == 0) {
+        cycles++;
+        op = *b:(program_addr + pc);
+        pc++;
+        if (op == $FF) {
+            cur_off = *w:(program_addr + cur_off + 2);
+            if (cur_off != $FFFF) { pc = cur_off + 4; }
+            else { halted = 1; }
+        } else {
+            if (op == $00) { op_nop(); }
+            if (op == $01) { op_push_imm(); }
+            if (op == $02) { op_push_var(); }
+            if (op == $03) { op_peek(); }
+            if (op == $04) { op_add_i16(); }
+            if (op == $05) { op_sub_i16(); }
+            if (op == $06) { op_mul_i16(); }
+            if (op == $07) { op_div_i16(); }
+            if (op == $08) { op_eq_i16(); }
+            if (op == $09) { op_lt_i16(); }
+            if (op == $0A) { op_gt_i16(); }
+            if (op == $0B) { op_i16_to_mf24(); }
+            if (op == $0C) { op_mf24_to_i16(); }
+            if (op == $0D) { op_nop(); }
+            if (op == $0E) { op_nop(); }
+            if (op == $0F) { op_nop(); }
+            if (op == $10) { op_store_var(); }
+            if (op == $11) { op_poke(); }
+            if (op == $12) { op_sys(); }
+            if (op == $13) { op_goto(); }
+            if (op == $14) { op_if_line(); }
+            if (op == $15) { op_gosub(); }
+            if (op == $16) { op_return(); }
+            if (op == $17) { op_for_i16(); }
+            if (op == $18) { op_next_i16(); }
+            if (op == $19) { op_print_i16(); }
+            if (op == $1A) { op_print_mf24(); }
+            if (op == $1B) { op_print_nl(); }
+            if (op == $1C) { op_input_mf24(); }
+            if (op == $1D) { op_input_i16(); }
+            if (op == $1E) { op_input_str(); }
+            if (op == $1F) { op_read_mf24(); }
+            if (op == $20) { op_push_str(); }
+            if (op == $21) { op_nop(); }
+            if (op == $22) { op_nop(); }
+            if (op == $23) { op_add_mf24(); }
+            if (op == $24) { op_sub_mf24(); }
+            if (op == $25) { op_mul_mf24(); }
+            if (op == $26) { op_div_mf24(); }
+            if (op == $27) { op_str_cat(); }
+            if (op == $28) { op_str_eq(); }
+            if (op == $29) { op_fn_len(); }
+            if (op == $2A) { op_fn_left(); }
+            if (op == $2B) { op_fn_right(); }
+            if (op == $2C) { op_fn_mid(); }
+            if (op == $2D) { op_fn_chr(); }
+            if (op == $2E) { op_fn_asc(); }
+            if (op == $2F) { op_fn_str_mf24(); }
+            if (op == $30) { op_fn_val(); }
+            if (op == $31) { op_fn_int(); }
+            if (op == $32) { op_fn_abs_i16(); }
+            if (op == $33) { op_print_str(); }
+            if (op == $34) { op_eq_mf24(); }
+            if (op == $35) { op_lt_mf24(); }
+            if (op == $36) { op_gt_mf24(); }
+            if (op == $37) { op_abs_mf24(); }
+            if (op == $38) { op_for_mf24(); }
+            if (op == $39) { op_next_mf24(); }
+            if (op == $3A) { op_fn_str_i16(); }
+            if (op == $3B) { op_read_i16(); }
+            if (op == $3C) { op_read_str(); }
+            if (op == $3D) { op_restore(); }
+            if (op == $3E) { op_dim_alloc(); }
+            if (op == $3F) { op_arr_load(); }
+            if (op == $40) { op_arr_store(); }
+            if (op == $41) { op_on_branch(); }
+            if (op == $42) { op_def_skip(); }
+            if (op == $43) { op_fn_call(); }
+            if (op == $44) { op_data_block(); }
+            if (op == $45) { op_if_inline(); }
+        }
+    }
+
+    if (data_size >= 4) { return *w:data_addr; }
+    return 0;
+}
+
+// -----------------------------------------------------------------------------
+// Master RUN Entry & Interactive Apple-Style ']' REPL Front-End
+// -----------------------------------------------------------------------------
+step cmd_bye { repl_active = 0; }
+
+export step run {
+    if (comp_err != 0) {
+        ptr_tmp = a:ERR_PREFIX; abi_puts();
+        tmp_val = comp_err; abi_print_uint();
+        ptr_tmp = a:ERR_IN; abi_puts();
+        tmp_val = err_line; abi_print_uint();
+        _A = 13; abi_putc();
+        comp_err = 0;
+        return 0;
+    }
+    data_size = var_count << 2;
+
+    *b:comp_base        = 0;
+    *b:(comp_base + 1)  = hdr_flags;
+    *w:(comp_base + 2)  = head_off;
+    *w:(comp_base + 4)  = line_count;
+    *w:(comp_base + 6)  = program_addr;
+    *w:(comp_base + 8)  = program_size;
+    *w:(comp_base + 10) = data_addr;
+    *w:(comp_base + 12) = data_size;
+    *w:(comp_base + 14) = str_pool_size;
+    return pass3_execute();
+}
+
+export step exec_direct {
+    comp_err   = 0;
+    in_ptr     = in_buf_addr;
+    parsed_num = 0;
+    has_num    = 0;
+
+    while (*b:in_ptr == 32) { in_ptr++; }
+    while (*b:in_ptr >= 48 && *b:in_ptr <= 57) {
+        has_num    = 1;
+        parsed_num = (parsed_num << 3) + (parsed_num << 1) + (*b:in_ptr - 48);
+        in_ptr++;
+    }
+    if (has_num == 1 && *b:in_ptr == 32) { in_ptr++; }
+
+    if (has_num == 1) {
+        _AX = parsed_num; src_ptr = in_ptr;
+        set_line(); return;
+    }
+    if (*b:in_ptr == 0) { return; }
+
+    src_ptr = in_ptr;
+    next_char(); next_token();
+
+    dst_copy = a:DIR_TABLE;
+    match_bit7_table();
+    if (tmp_var != 255) {
+        if (tmp_var == 0) { run(); }
+        if (tmp_var == 1) { list_program(); }
+        if (tmp_var == 2) { init_system(); }
+        if (tmp_var == 3) { cmd_bye(); }
+    }
+}
+
+export step repl_loop {
+    init_system();
+    repl_active = 1;
+
+    while (repl_active == 1) {
+        _A = 93; abi_putc();
+        abi_getline();
+        exec_direct();
+    }
+}

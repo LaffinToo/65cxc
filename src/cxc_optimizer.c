@@ -33,7 +33,8 @@ int cxc_opt_pass_constant_folding(CxCProgram *prog, CxCOptimizerStats *stats) {
         CxCInstr *in1 = &prog->code[i + 1];
         CxCInstr *in2 = &prog->code[i + 2];
 
-        if (in0->opcode == OP_LOAD_IMM && in1->opcode == OP_LOAD_IMM) {
+        if (in0->opcode == OP_LOAD_IMM && in0->r_src == 0 &&
+            in1->opcode == OP_LOAD_IMM && in1->r_src == 0) {
             uint8_t rA = in0->r_dst;
             uint8_t rB = in1->r_dst;
             uint16_t imm1 = in0->imm_or_offset;
@@ -99,7 +100,7 @@ int cxc_opt_pass_algebraic_simplification(CxCProgram *prog, CxCOptimizerStats *s
         CxCInstr *in0 = &prog->code[i];
         CxCInstr *in1 = &prog->code[i + 1];
 
-        if (in0->opcode == OP_LOAD_IMM && in1->r_src == in0->r_dst) {
+        if (in0->opcode == OP_LOAD_IMM && in0->r_src == 0 && in1->r_src == in0->r_dst) {
             uint16_t imm = in0->imm_or_offset;
 
             /* Identity: x + 0 -> x, x - 0 -> x */
@@ -226,7 +227,7 @@ int cxc_opt_pass_status_flags(CxCProgram *prog, CxCOptimizerStats *stats) {
         CxCInstr *in2 = &prog->code[i + 2];
 
         /* Redundant comparison against zero before branch */
-        if (in0->opcode == OP_LOAD_IMM && in0->imm_or_offset == 0) {
+        if (in0->opcode == OP_LOAD_IMM && in0->r_src == 0 && in0->imm_or_offset == 0) {
             uint8_t zero_reg = in0->r_dst;
             if (in1->opcode == OP_CMP_NE && in1->r_src == zero_reg) {
                 uint8_t flag_reg = in1->r_dst;
@@ -315,8 +316,35 @@ int cxc_opt_pass_dead_code_elimination(CxCProgram *prog, CxCOptimizerStats *stat
         reachable[prog->entry_ip] = true;
 
         for (int s = 0; s < prog->symbols.count; s++) {
-            if (prog->symbols.symbols[s].type == SYM_FUNC && prog->symbols.symbols[s].is_exported) {
+            if (prog->symbols.symbols[s].type == SYM_FUNC &&
+                (prog->symbols.symbols[s].is_exported || prog->symbols.symbols[s].is_referenced)) {
                 int f_ip = prog->symbols.symbols[s].func_entry_ip;
+                if (f_ip >= 0 && f_ip < prog->code_len && !reachable[f_ip]) {
+                    queue[q_tail++] = f_ip;
+                    reachable[f_ip] = true;
+                }
+            }
+        }
+
+        for (int f = 0; f < prog->packet.field_count; f++) {
+            const CxCPacketField *pf = &prog->packet.fields[f];
+            if (pf->is_table && pf->table_len > 0) {
+                for (int t = 0; t < pf->table_len; t++) {
+                    uint32_t rv = (uint32_t)pf->table_data[t];
+                    if (rv & CXC_TBL_FUNC_TAG) {
+                        int f_ip = (int)(rv & 0xFFFFu);
+                        if (f_ip >= 0 && f_ip < prog->code_len && !reachable[f_ip]) {
+                            queue[q_tail++] = f_ip;
+                            reachable[f_ip] = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        for (int i = 0; i < prog->code_len; i++) {
+            if (prog->code[i].opcode == OP_LOAD_IMM && prog->code[i].r_src == 1) {
+                int f_ip = (int)prog->code[i].imm_or_offset;
                 if (f_ip >= 0 && f_ip < prog->code_len && !reachable[f_ip]) {
                     queue[q_tail++] = f_ip;
                     reachable[f_ip] = true;
@@ -422,7 +450,8 @@ int cxc_opt_pass_compact_nops(CxCProgram *prog, CxCOptimizerStats *stats) {
     for (int i = 0; i < prog->code_len; i++) {
         if (prog->code[i].opcode != OP_NOP) {
             CxCInstr in = prog->code[i];
-            if (in.opcode == OP_JMP || in.opcode == OP_JZ || in.opcode == OP_JNZ || in.opcode == OP_CALL_INTERNAL) {
+            if (in.opcode == OP_JMP || in.opcode == OP_JZ || in.opcode == OP_JNZ || in.opcode == OP_CALL_INTERNAL ||
+                (in.opcode == OP_LOAD_IMM && in.r_src == 1)) {
                 if (in.imm_or_offset < prog->code_len) {
                     in.imm_or_offset = (uint16_t)remap[in.imm_or_offset];
                 }
@@ -433,6 +462,21 @@ int cxc_opt_pass_compact_nops(CxCProgram *prog, CxCOptimizerStats *stats) {
 
     if (prog->entry_ip < prog->code_len) {
         prog->entry_ip = (uint16_t)remap[prog->entry_ip];
+    }
+
+    for (int f = 0; f < prog->packet.field_count; f++) {
+        CxCPacketField *pf = &prog->packet.fields[f];
+        if (pf->is_table && pf->table_len > 0) {
+            for (int t = 0; t < pf->table_len; t++) {
+                uint32_t rv = (uint32_t)pf->table_data[t];
+                if (rv & CXC_TBL_FUNC_TAG) {
+                    uint16_t old_ip = (uint16_t)(rv & 0xFFFFu);
+                    if (old_ip < prog->code_len) {
+                        pf->table_data[t] = (int32_t)((uint32_t)remap[old_ip] | CXC_TBL_FUNC_TAG);
+                    }
+                }
+            }
+        }
     }
 
     for (int s = 0; s < prog->symbols.count; s++) {

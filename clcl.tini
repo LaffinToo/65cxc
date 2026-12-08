@@ -4,12 +4,12 @@
 
 [Project]
 name = cxc
-version = 2.11.6
+version = 2.11.8
 description = High-Level Assembler (HLA) & 6502 Substrate Compiler
 author = Luis Espinoza
 license = MIT
 author_hash = a0d7e5f35727287c0141c24495340062fb71407dea287b5addf62cdd48966397
-project_hash = a62ef95bf5cf4c41cd05d652709b8d8d377c11799d6929a3b091e29c984aab49
-lineage_hash = e11180e2e9e7b0e49523d1e096ca2521c10e42a65177f30f0aa16b10ee1fe245
-code_hash = cf68c169d04b9c9d98baf05165346aa98a7a2a96ccaa8c89168388a68353643d
+project_hash = 099ad3de980ef952c40c10e3202152a7b79389a0bd21ec01ae7a61e3c698bc4f
+lineage_hash = de6e7e48fe8787ae3898cd07d4d77e30a50ef0e8c1ab6b86469a3e01b01e98c2
+code_hash = 2a8a208d9a3ea9618dace9482cc122af553f04b2ca92307e9e95269c6e440fe1
 author_sig = 9955a32c24d7e6a0045be2c820a7e52e03b3fd986e8bf44a121bf0dbb2b3f59c

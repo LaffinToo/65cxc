@@ -172,19 +172,20 @@ static CxCOpcode assign_op_to_ir(CxCTokenType t) {
 /* Parse optional size qualifier after '*': *b:, *w:, *sb:, *sw:, *d: */
 static bool parse_ptr_size_qualifier(CxCParser *parser, bool *out_signed) {
   bool is_u8 = false;
-  if (out_signed) *out_signed = false;
+  if (out_signed)
+    *out_signed = false;
   if (check(parser, TOK_IDENT)) {
     const char *s = parser->current.str_val;
-    if (strcmp(s, "b") == 0 || strcmp(s, "sb") == 0 ||
-        strcmp(s, "w") == 0 || strcmp(s, "sw") == 0 ||
-        strcmp(s, "d") == 0) {
+    if (strcmp(s, "b") == 0 || strcmp(s, "sb") == 0 || strcmp(s, "w") == 0 ||
+        strcmp(s, "sw") == 0 || strcmp(s, "d") == 0) {
       is_u8 = (strcmp(s, "b") == 0 || strcmp(s, "sb") == 0);
       if (out_signed) {
         *out_signed = (strcmp(s, "sb") == 0 || strcmp(s, "sw") == 0);
       }
       advance(parser);
-      consume(parser, TOK_COLON,
-              "Expected ':' after pointer size qualifier (*b:, *w:, *sb:, *sw:)");
+      consume(
+          parser, TOK_COLON,
+          "Expected ':' after pointer size qualifier (*b:, *w:, *sb:, *sw:)");
     }
   }
   return is_u8;
@@ -202,16 +203,19 @@ static void add_table_fixup(CxCParser *parser, const char *table_name,
   }
 }
 
-static void apply_table_fixups_for_func(CxCParser *parser, const char *func_name,
+static void apply_table_fixups_for_func(CxCParser *parser,
+                                        const char *func_name,
                                         int func_entry_ip) {
-  if (!parser || !func_name) return;
+  if (!parser || !func_name)
+    return;
   for (int i = 0; i < parser->table_fixup_count; i++) {
     TableFwdFixup *fix = &parser->table_fixups[i];
     if (strcmp(fix->func_name, func_name) == 0) {
       CxCPacketField *f =
           cxc_packet_find_field(&parser->prog->packet, fix->table_name);
       if (f && fix->element_index >= 0 && fix->element_index < f->table_len) {
-        f->table_data[fix->element_index] = (int32_t)func_entry_ip;
+        f->table_data[fix->element_index] =
+            (int32_t)((uint32_t)func_entry_ip | CXC_TBL_FUNC_TAG);
       }
     }
   }
@@ -235,10 +239,14 @@ static uint16_t resolve_or_create_var_offset(CxCParser *parser,
     return sym->offset;
   }
 
-  CxCFieldType ftype = decl_u8
-                           ? (is_signed ? FIELD_TYPE_I8 : FIELD_TYPE_U8_LOW)
-                           : (is_signed ? FIELD_TYPE_I16 : FIELD_TYPE_U16);
-  cxc_packet_add_field(&parser->prog->packet, name, ftype);
+  CxCFieldType ftype = decl_u8 ? (is_signed ? FIELD_TYPE_I8 : FIELD_TYPE_U8_LOW)
+                               : (is_signed ? FIELD_TYPE_I16 : FIELD_TYPE_U16);
+  if (!cxc_packet_add_field(&parser->prog->packet, name, ftype)) {
+    error_at(parser, &parser->current, "too many globals (packet full)");
+    if (out_field)
+      *out_field = NULL;
+    return 0;
+  }
   f = cxc_packet_find_field(&parser->prog->packet, name);
   if (f) {
     f->is_signed = is_signed;
@@ -246,6 +254,8 @@ static uint16_t resolve_or_create_var_offset(CxCParser *parser,
         cxc_symbols_add(&parser->prog->symbols, name, SYM_FIELD, f->offset);
     if (sidx >= 0) {
       parser->prog->symbols.symbols[sidx].is_signed = is_signed;
+    } else {
+      error_at(parser, &parser->current, "too many symbols");
     }
   }
   if (out_field)
@@ -256,13 +266,18 @@ static uint16_t resolve_or_create_var_offset(CxCParser *parser,
 /* Resolve member offset and element size for a packet type */
 static bool resolve_packet_member(const CxCPacketType *pt, const char *m_name,
                                   int *out_offset, uint8_t *out_sz) {
-  if (out_offset) *out_offset = 0;
-  if (out_sz) *out_sz = 1;
-  if (!pt || !m_name) return false;
+  if (out_offset)
+    *out_offset = 0;
+  if (out_sz)
+    *out_sz = 1;
+  if (!pt || !m_name)
+    return false;
   for (int m = 0; m < pt->member_count; m++) {
     if (strcmp(pt->members[m].name, m_name) == 0) {
-      if (out_offset) *out_offset = pt->members[m].offset;
-      if (out_sz) *out_sz = pt->members[m].elem_size;
+      if (out_offset)
+        *out_offset = pt->members[m].offset;
+      if (out_sz)
+        *out_sz = pt->members[m].elem_size;
       return true;
     }
   }
@@ -282,8 +297,10 @@ static void parse_packet_def(CxCParser *parser);
 static void load_library(CxCParser *parser, const char *lib_name);
 static void cxc_link_libraries(CxCParser *parser);
 static int cxc_add_string(CxCProgram *prog, const char *str);
-static bool parse_func_call_tail(CxCParser *parser, const char *name, uint8_t target_reg);
-static bool resolve_shared_path(const char *module_name, char *out_path, size_t out_sz);
+static bool parse_func_call_tail(CxCParser *parser, const char *name,
+                                 uint8_t target_reg);
+static bool resolve_shared_path(const char *module_name, char *out_path,
+                                size_t out_sz);
 
 static void skip_conditional_block(CxCParser *parser, bool skip_to_ifend_only) {
   int depth = 0;
@@ -383,12 +400,8 @@ static void parse_at_directive(CxCParser *parser) {
         char cand[128];
         char resolved[256];
 
-        const char *patterns[] = {
-          "machines/%s/rom",
-          "%s/rom",
-          "machines/%s",
-          "%s"
-        };
+        const char *patterns[] = {"machines/%s/rom", "%s/rom", "machines/%s",
+                                  "%s"};
         for (size_t i = 0; i < sizeof(patterns) / sizeof(patterns[0]); i++) {
           snprintf(cand, sizeof(cand), patterns[i], m_name);
           if (resolve_shared_path(cand, resolved, sizeof(resolved))) {
@@ -427,9 +440,11 @@ static void parse_at_directive(CxCParser *parser) {
           snprintf(p4, sizeof(p4), "%s-%s", m, os_name);
           snprintf(p5, sizeof(p5), "machines/%s-%s", m, os_name);
 
-          const char *m_patterns[] = { p1, p2, p3, p4, p5 };
-          for (size_t i = 0; i < sizeof(m_patterns) / sizeof(m_patterns[0]); i++) {
-            if (resolve_shared_path(m_patterns[i], resolved, sizeof(resolved))) {
+          const char *m_patterns[] = {p1, p2, p3, p4, p5};
+          for (size_t i = 0; i < sizeof(m_patterns) / sizeof(m_patterns[0]);
+               i++) {
+            if (resolve_shared_path(m_patterns[i], resolved,
+                                    sizeof(resolved))) {
               load_library(parser, m_patterns[i]);
               loaded = true;
               break;
@@ -551,7 +566,7 @@ static void parse_at_directive(CxCParser *parser) {
 }
 
 static int parse_table_elements(CxCParser *parser, const char *tbl_name,
-                                 int32_t table_data[256]) {
+                                int32_t table_data[256]) {
   int count = 0;
   while (!check(parser, TOK_RBRACKET) && !check(parser, TOK_EOF)) {
     bool has_brace = match(parser, TOK_LBRACE);
@@ -586,8 +601,9 @@ static int parse_table_elements(CxCParser *parser, const char *tbl_name,
             CxCSymbol *sym = cxc_symbols_find(&parser->prog->symbols, target);
             int32_t val = 0;
             if (sym && sym->type == SYM_FUNC) {
+              sym->is_referenced = true;
               if (sym->func_entry_ip >= 0) {
-                val = (int32_t)sym->func_entry_ip;
+                val = (int32_t)((uint32_t)sym->func_entry_ip | CXC_TBL_FUNC_TAG);
               } else {
                 add_table_fixup(parser, tbl_name, count, target);
               }
@@ -1014,9 +1030,9 @@ static void cxc_link_libraries(CxCParser *parser) {
 
       if (parser->pass == 1 && sym->func_entry_ip >= 0)
         continue;
-      
+
       if (sym->lib_idx < 0 || sym->lib_idx >= parser->prog->library_count)
-            continue;
+        continue;
       CxCLibrary *lib = &parser->prog->libraries[sym->lib_idx];
       CxCProgram *lib_prog = lib->prog;
       if (!lib_prog)
@@ -1027,7 +1043,7 @@ static void cxc_link_libraries(CxCParser *parser) {
         continue;
       int end_ip = start_ip;
       while (end_ip < lib_prog->code_len &&
-        lib_prog->code[end_ip].opcode != OP_RET) {
+             lib_prog->code[end_ip].opcode != OP_RET) {
         end_ip++;
       }
       int func_len = (end_ip - start_ip + 1);
@@ -1285,7 +1301,8 @@ static bool resolve_scoped_call(CxCParser *parser, const char *mod_name,
 
 /* Parse and emit calls for built-ins, standard functions, and scoped calls.
  * Returns true if a call was parsed and handled. */
-static bool parse_func_call_tail(CxCParser *parser, const char *name, uint8_t target_reg) {
+static bool parse_func_call_tail(CxCParser *parser, const char *name,
+                                 uint8_t target_reg) {
   /* Check for module::function scoped call */
   if (match(parser, TOK_COLON_COLON)) {
     consume(parser, TOK_IDENT, "Expected function name after '::'");
@@ -1342,8 +1359,8 @@ static bool parse_func_call_tail(CxCParser *parser, const char *name, uint8_t ta
     uint8_t call_flags = parse_call_args(parser);
     CxCSymbol *sym = cxc_symbols_find(&parser->prog->symbols, name);
     if (sym && sym->type == SYM_EXTERN_SYS) {
-      emit_instr(parser->prog, OP_CALL_SYS, target_reg, call_flags,
-                 sym->offset, parser->previous.line);
+      emit_instr(parser->prog, OP_CALL_SYS, target_reg, call_flags, sym->offset,
+                 parser->previous.line);
       return true;
     } else if (sym && sym->type == SYM_FUNC) {
       if (sym->is_library)
@@ -1354,9 +1371,20 @@ static bool parse_func_call_tail(CxCParser *parser, const char *name, uint8_t ta
                  parser->previous.line);
       return true;
     } else {
+      CxCPacketField *fn_var =
+          cxc_packet_find_field(&parser->prog->packet, name);
+      if (fn_var || (sym && sym->type == SYM_FIELD)) {
+        uint16_t f_off = fn_var ? fn_var->offset : sym->offset;
+        uint8_t u8_flag = (fn_var && fn_var->elem_size == 1) ? 1 : 0;
+        emit_instr(parser->prog, OP_LOAD_FIELD, target_reg, u8_flag, f_off,
+                   parser->previous.line);
+        emit_instr(parser->prog, OP_CALL_IND, target_reg, call_flags, 0,
+                   parser->previous.line);
+        return true;
+      }
       if (parser->pass == 1) {
-        cxc_symbols_add_forward_decl(&parser->prog->symbols, name, false,
-                                     false, parser->previous.line);
+        cxc_symbols_add_forward_decl(&parser->prog->symbols, name, false, false,
+                                     parser->previous.line);
         emit_instr(parser->prog, OP_CALL_INTERNAL, target_reg, call_flags, 0,
                    parser->previous.line);
         return true;
@@ -1372,22 +1400,24 @@ static bool parse_func_call_tail(CxCParser *parser, const char *name, uint8_t ta
 }
 
 static void parse_primary(CxCParser *parser, uint8_t target_reg) {
-  /* Size-qualified direct memory dereference: *b:addr, *w:addr, *sb:addr, *sw:addr, *d:addr */
+  /* Size-qualified direct memory dereference: *b:addr, *w:addr, *sb:addr,
+   * *sw:addr, *d:addr */
   if (match(parser, TOK_STAR)) {
     int line = parser->previous.line;
     bool ptr_signed = false;
     bool is_u8 = parse_ptr_size_qualifier(parser, &ptr_signed);
-    if (ptr_signed) parser->last_expr_signed = true;
+    if (ptr_signed)
+      parser->last_expr_signed = true;
     CxCOpcode peek_op = is_u8 ? OP_PEEK_U8 : OP_PEEK_U16;
     CxCOpcode poke_op = is_u8 ? OP_POKE_U8 : OP_POKE_U16;
     uint8_t addr_reg = CXC_ADDR_IMM;
     uint16_t imm_addr = 0;
-    uint8_t peek_dst = (ptr_signed && is_u8) ? (uint8_t)(target_reg | 0x20) : target_reg;
+    uint8_t peek_dst =
+        (ptr_signed && is_u8) ? (uint8_t)(target_reg | 0x20) : target_reg;
 
     if (match(parser, TOK_INT)) {
       imm_addr = (uint16_t)parser->previous.int_val;
-      emit_instr(parser->prog, peek_op, peek_dst, CXC_ADDR_IMM, imm_addr,
-                 line);
+      emit_instr(parser->prog, peek_op, peek_dst, CXC_ADDR_IMM, imm_addr, line);
     } else {
       addr_reg = (target_reg + 1) % 8;
       parse_primary(parser, addr_reg);
@@ -1417,7 +1447,8 @@ static void parse_primary(CxCParser *parser, uint8_t target_reg) {
     if (match(parser, TOK_STAR)) {
       bool ptr_signed = false;
       bool is_u8 = parse_ptr_size_qualifier(parser, &ptr_signed);
-      if (ptr_signed) parser->last_expr_signed = true;
+      if (ptr_signed)
+        parser->last_expr_signed = true;
       CxCOpcode peek_op = is_u8 ? OP_PEEK_U8 : OP_PEEK_U16;
       CxCOpcode poke_op = is_u8 ? OP_POKE_U8 : OP_POKE_U16;
       if (match(parser, TOK_INT)) {
@@ -1454,7 +1485,8 @@ static void parse_primary(CxCParser *parser, uint8_t target_reg) {
       }
 
       CxCPacketField *f = NULL;
-      uint16_t offset = resolve_or_create_var_offset(parser, name, false, false, &f);
+      uint16_t offset =
+          resolve_or_create_var_offset(parser, name, false, false, &f);
       bool is_u8_elem = (f && f->elem_size == 1);
 
       if (match(parser, TOK_LBRACKET)) {
@@ -1522,11 +1554,10 @@ static void parse_primary(CxCParser *parser, uint8_t target_reg) {
       /* 1. Check if it's a function */
       CxCSymbol *sym = cxc_symbols_find(&parser->prog->symbols, target);
       if (sym && sym->type == SYM_FUNC) {
-        if (sym->is_library)
-          sym->is_referenced = true;
+        sym->is_referenced = true;
         uint16_t addr =
             (sym->func_entry_ip >= 0) ? (uint16_t)sym->func_entry_ip : 0;
-        emit_instr(parser->prog, OP_LOAD_IMM, target_reg, 0, addr, line);
+        emit_instr(parser->prog, OP_LOAD_IMM, target_reg, 1, addr, line);
         return;
       }
 
@@ -1615,6 +1646,13 @@ static void parse_primary(CxCParser *parser, uint8_t target_reg) {
       emit_instr(parser->prog, is_u8_elem ? OP_LOAD_ELEM_U8 : OP_LOAD_ELEM,
                  target_reg, idx_reg, base_offset, parser->previous.line);
 
+      if (match(parser, TOK_LPAREN)) {
+        uint8_t call_flags = parse_call_args(parser);
+        emit_instr(parser->prog, OP_CALL_IND, target_reg, call_flags, 0,
+                   parser->previous.line);
+        return;
+      }
+
       if (match(parser, TOK_INC) || match(parser, TOK_DEC)) {
         bool is_inc = (parser->previous.type == TOK_INC);
         uint8_t tmp_reg = (target_reg + 2) % 8;
@@ -1651,7 +1689,8 @@ static void parse_primary(CxCParser *parser, uint8_t target_reg) {
       if (is_signed_var) {
         parser->last_expr_signed = true;
       }
-      uint8_t is_u8_var = (f && f->elem_size == 1) ? (is_signed_var ? 2 : 1) : 0;
+      uint8_t is_u8_var =
+          (f && f->elem_size == 1) ? (is_signed_var ? 2 : 1) : 0;
       if (match(parser, TOK_DOT)) {
         consume(parser, TOK_IDENT, "Expected field name after '.'");
         char m_name[32];
@@ -2226,9 +2265,10 @@ static void parse_assignment(CxCParser *parser, bool decl_u8, bool is_signed,
             cxc_packet_find_field(&parser->prog->packet, target_name);
         if (af) {
           af->is_signed = is_signed;
-          int sidx = cxc_symbols_add(&parser->prog->symbols, target_name, SYM_FIELD,
-                          af->offset);
-          if (sidx >= 0) parser->prog->symbols.symbols[sidx].is_signed = is_signed;
+          int sidx = cxc_symbols_add(&parser->prog->symbols, target_name,
+                                     SYM_FIELD, af->offset);
+          if (sidx >= 0)
+            parser->prog->symbols.symbols[sidx].is_signed = is_signed;
         }
         match(parser, TOK_SEMICOLON);
         return;
@@ -2293,6 +2333,13 @@ static void parse_assignment(CxCParser *parser, bool decl_u8, bool is_signed,
     offset += (uint16_t)m_offset;
     is_u8_elem = (m_sz == 1);
     u8_flag = is_u8_elem ? 1 : 0;
+  } else if (is_array && match(parser, TOK_LPAREN)) {
+    uint8_t call_flags = parse_call_args(parser);
+    emit_instr(parser->prog, is_u8_elem ? OP_LOAD_ELEM_U8 : OP_LOAD_ELEM, 0,
+               idx_reg, offset, line);
+    emit_instr(parser->prog, OP_CALL_IND, 0, call_flags, 0, line);
+    match(parser, TOK_SEMICOLON);
+    return;
   }
 
   if (match(parser, TOK_SWAP)) {
@@ -2621,7 +2668,8 @@ static void parse_statement(CxCParser *parser) {
       bool decl_u8 = (strcmp(name, "b") == 0 || strcmp(name, "sb") == 0);
       bool is_signed = (strcmp(name, "sb") == 0 || strcmp(name, "sw") == 0);
       consume(parser, TOK_IDENT,
-              "Expected variable name after size qualifier ('b:', 'w:', 'sb:', 'sw:')");
+              "Expected variable name after size qualifier ('b:', 'w:', 'sb:', "
+              "'sw:')");
       parse_assignment(parser, decl_u8, is_signed, true);
       return;
     }
@@ -2793,10 +2841,12 @@ static void parse_packet_def(CxCParser *parser) {
                              array_len, ft);
         CxCPacketField *f =
             cxc_packet_find_field(&parser->prog->packet, field_name);
-        if (f) f->is_signed = is_signed;
-        int sidx = cxc_symbols_add(&parser->prog->symbols, field_name, SYM_FIELD,
-                        (uint16_t)offset);
-        if (sidx >= 0) parser->prog->symbols.symbols[sidx].is_signed = is_signed;
+        if (f)
+          f->is_signed = is_signed;
+        int sidx = cxc_symbols_add(&parser->prog->symbols, field_name,
+                                   SYM_FIELD, (uint16_t)offset);
+        if (sidx >= 0)
+          parser->prog->symbols.symbols[sidx].is_signed = is_signed;
       } else {
         CxCFieldType ft = (elem_sz == 1)
                               ? (is_signed ? FIELD_TYPE_I8 : FIELD_TYPE_U8_LOW)
@@ -2812,9 +2862,10 @@ static void parse_packet_def(CxCParser *parser) {
             parser->prog->packet.total_size = (uint16_t)(offset + elem_sz);
           }
         }
-        int sidx = cxc_symbols_add(&parser->prog->symbols, field_name, SYM_FIELD,
-                        (uint16_t)offset);
-        if (sidx >= 0) parser->prog->symbols.symbols[sidx].is_signed = is_signed;
+        int sidx = cxc_symbols_add(&parser->prog->symbols, field_name,
+                                   SYM_FIELD, (uint16_t)offset);
+        if (sidx >= 0)
+          parser->prog->symbols.symbols[sidx].is_signed = is_signed;
       }
     }
 
@@ -2872,6 +2923,12 @@ static void parse_function(CxCParser *parser, bool is_export, bool is_step) {
 
   int saved_sym_count = parser->prog->symbols.count;
 
+  /* Params are function-scoped, but body-created implicit globals persist
+   * (first write creates). Track shadowed entries so only params are popped. */
+  CxCSymbol saved_shadowed[32];
+  int saved_shadowed_idx[32];
+  int saved_shadowed_count = 0;
+
   /* Check for Parameter List: func name(a, b, c) or step name(a, b) */
   if (match(parser, TOK_LPAREN)) {
     int param_idx = 0;
@@ -2881,17 +2938,30 @@ static void parse_function(CxCParser *parser, bool is_export, bool is_step) {
         char param_name[32];
         strncpy(param_name, parser->previous.str_val, sizeof(param_name) - 1);
         param_name[sizeof(param_name) - 1] = '\0';
-        int sidx = cxc_symbols_add(&parser->prog->symbols, param_name, SYM_FIELD,
-                        (uint16_t)(param_idx * 2));
-        if (sidx >= 0) parser->prog->symbols.symbols[sidx].is_param = true;
+        CxCSymbol *pre = cxc_symbols_find(&parser->prog->symbols, param_name);
+        if (pre) {
+          int pidx = (int)(pre - parser->prog->symbols.symbols);
+          if (pidx < saved_sym_count && saved_shadowed_count < 32) {
+            saved_shadowed[saved_shadowed_count] = *pre;
+            saved_shadowed_idx[saved_shadowed_count] = pidx;
+            saved_shadowed_count++;
+          }
+        }
+        int sidx = cxc_symbols_add(&parser->prog->symbols, param_name,
+                                   SYM_FIELD, (uint16_t)(param_idx * 2));
+        if (sidx >= 0)
+          parser->prog->symbols.symbols[sidx].is_param = true;
         param_idx++;
       } while (match(parser, TOK_COMMA));
     }
     consume(parser, TOK_RPAREN, "Expected ')' after parameter list");
   }
+  int param_end = parser->prog->symbols.count;
 
   /* Check for Forward Declaration: step fn_name; or step fn_name(a, b); */
   if (match(parser, TOK_SEMICOLON)) {
+    for (int i = 0; i < saved_shadowed_count; i++)
+      parser->prog->symbols.symbols[saved_shadowed_idx[i]] = saved_shadowed[i];
     parser->prog->symbols.count = saved_sym_count;
     cxc_symbols_add_forward_decl(&parser->prog->symbols, fn_name, is_export,
                                  is_step, decl_line);
@@ -2920,8 +2990,20 @@ static void parse_function(CxCParser *parser, bool is_export, bool is_step) {
     emit_instr(parser->prog, OP_RET, 0, 0, 0, parser->previous.line);
   }
 
-  /* Pop local parameter symbols */
-  parser->prog->symbols.count = saved_sym_count;
+  /* Pop only this function's params; body-created implicit globals persist. */
+  for (int i = 0; i < saved_shadowed_count; i++)
+    parser->prog->symbols.symbols[saved_shadowed_idx[i]] = saved_shadowed[i];
+  {
+    int nparams = param_end - saved_sym_count;
+    if (nparams > 0) {
+      int tail = parser->prog->symbols.count - param_end;
+      if (tail > 0)
+        memmove(&parser->prog->symbols.symbols[saved_sym_count],
+                &parser->prog->symbols.symbols[param_end],
+                (size_t)tail * sizeof(CxCSymbol));
+      parser->prog->symbols.count -= nparams;
+    }
+  }
 }
 
 int cxc_parse_source(CxCProgram *prog, const char *source) {

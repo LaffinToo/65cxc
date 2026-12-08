@@ -1,8 +1,22 @@
 # CxC (Sexy) Constrained Systems Language — Roadmap & Architecture Specification
 
-**Document Identifier:** CXC-STANDALONE-ROADMAP-v2.11.5  
+**Document Identifier:** CXC-STANDALONE-ROADMAP-v2.11.8  
 **Target Platform:** MOS 6502 (NMOS) / W65C02S (CMOS) / CxC Virtual Machine (`cxcm`)  
 **Core Directive:** Self-contained, zero-dependency High-Level Assembler (HLA), optimizing compiler, and W65C02S headless virtual machine emulator.
+
+---
+
+## 🚀 Completed Flagship Milestones: v2.11.8 Large-Script Capacity, Symbolic Jump Tables & ZP Fixes
+
+- [x] **1. Symbolic Jump Tables & Indirect Dispatch (`OP_CALL_IND`, `CXC_TBL_FUNC_TAG`, `rts_tramp`)**
+  - [x] Tagged `a:step_name` entries in `table:w` initializers (`parse_table_elements` & `apply_table_fixups_for_func`) with `CXC_TBL_FUNC_TAG`.
+  - [x] Emitted `OP_LOAD_IMM (r_src=1)` for scalar `a:fn` and lowered indexed (`OP_VEC[idx]();`) and scalar (`fp();`) calls via `OP_CALL_IND` and 6502 `rts_tramp`.
+- [x] **2. Expanded Compiler Capacity & Parser Parameter Retention**
+  - [x] Raised `CXC_MAX_PACKET_FIELDS` (`256`), `CXC_MAX_SYMBOLS` (`1024`), and `CXC_MAX_CODE_SIZE` (`16384`) with explicit overflow diagnostics.
+  - [x] Preserved implicit globals created inside parameterized `step` bodies across `parse_function` cleanup.
+- [x] **3. 6502 Zero-Page & Optimizer Hardening**
+  - [x] Stopped promoting `0x10000` (`zp_t0`/`zp_t1`) operands to 3-byte ABS and fixed `ir_cmp_eq`/`ir_cmp_ne` ZP branch offsets (`0x0C -> 0x0A`).
+  - [x] Guarded `OP_LOAD_IMM (r_src==1)` and `CXC_TBL_FUNC_TAG` in optimizer DCE and NOP compaction.
 
 ---
 

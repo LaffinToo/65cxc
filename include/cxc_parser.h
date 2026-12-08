@@ -46,6 +46,7 @@ typedef enum {
     OP_SET_CPUREG,     /* cpu_reg[r_src] = (r_dst == 0xFF ? imm : r_dst) */
     OP_LOAD_STR,       /* r_dst = str_table[imm_or_offset] */
     OP_CALL_INTERNAL,  /* Call function at IP */
+    OP_CALL_IND,       /* Call function at IP held in r_dst */
     OP_CALL_SYS,     /* Call external System Coord */
     OP_RET,            /* return rX */
     OP_YIELD,          /* yield cooperative */
@@ -71,6 +72,7 @@ typedef enum {
 #define CXC_ADDR_IMM    0xFFu
 #define CXC_CPUREG_INC  0xFEu
 #define CXC_CPUREG_XFER 0x80u
+#define CXC_TBL_FUNC_TAG 0x40000000u
 #define CXC_MAX_STRINGS 256
 #define CXC_MAX_IMPORTS 16
 #define CXC_MAX_FIXUPS  128

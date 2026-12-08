@@ -9,6 +9,12 @@
 - VM Runtime & Instruction Decoder (`src/cxc_vm.c`)
 - CXB Container Emission & Loading
 
+## Resolved Issues in v2.11.8
+- **Parameterized `step` Implicit Global Truncation (`src/cxc_parser.c`)**: Preserved implicit globals created inside parameterized `step` bodies across parameter scope cleanup.
+- **6502 Zero-Page `0x10000` Promotion & Branch Offsets (`src/cxc_target_6502.c`)**: Stopped promoting `0x10000` (`zp_t0`/`zp_t1`) operands to 3-byte ABS addressing and fixed `ir_cmp_eq`/`ir_cmp_ne` relative branch offsets (`0x0C -> 0x0A`).
+- **64 KB Buffer Wrap (`src/cxc_target_6502.c`)**: Added 32-bit `cur_addr` calculation and `emit.cap`/`emit.overflow` 64 KB `bin[]` guard.
+- **Optimizer DCE & Compaction on Indirect Targets (`src/cxc_optimizer.c`)**: Guarded `OP_LOAD_IMM (r_src==1)`, seeded DCE reachability from `CXC_TBL_FUNC_TAG` / `OP_LOAD_IMM (r_src==1)` / `is_referenced`, and remapped indirect targets in `cxc_opt_pass_compact_nops`.
+
 ## Resolved Issues in v2.11.0
 - **String Table Capacity**: Expanded `CXC_MAX_STRINGS` from 64 to 256 in `include/cxc_parser.h`, preventing truncation in string-heavy applications and disassemblers.
 - **Small-C Modernization & Virtual Register Deprecation**: Modernized `apps/cxc-c.cxc` and `apps/cxc-oc.cxc` from obsolete typeless dialect with `r0..r15` to v2.11.0 typed packets, native pointer dereferences (`*b:`), and dedicated argument registers.

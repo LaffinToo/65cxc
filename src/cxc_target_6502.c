@@ -153,6 +153,9 @@ static const M65_OpInfo g_65_opcodes[256] = {
 #define ARG_ZP_SCR_LO (0x90000 | 2)
 #define ARG_ZP_SCR_HI (0x90000 | 3)
 #define ARG_TBL(f_idx, del) (0xA0000 | (((del) & 0xFF) << 8) | ((f_idx) & 0xFF))
+#define ARG_LABEL_LO(target) (0xB0000 | ((target) & 0xFFFF))
+#define ARG_LABEL_HI(target) (0xC0000 | ((target) & 0xFFFF))
+#define ARG_RTS_TRAMP (0xD0000)
 
 typedef enum { EMIT_ASM, EMIT_BIN, EMIT_LEN } EmitMode;
 
@@ -161,6 +164,9 @@ typedef struct {
   FILE *fp;
   uint8_t *bin;
   size_t sz;
+  size_t cap;   /* bin capacity; writes at/past cap latch overflow */
+  int overflow; /* latched write-past-cap; caller fails loudly */
+
   const CxCProgram *prog;
   const uint16_t *label_addrs;
   const uint16_t *str_offsets;
@@ -256,6 +262,20 @@ static uint8_t resolve_arg_byte(const CxCEmitter *e, int32_t arg,
                           : e->str_base;
     return (uint8_t)((s_addr >> 8) & 0xFF);
   }
+  if ((arg & 0xF0000) == 0xB0000) {
+    uint16_t target_ip = (uint16_t)(arg & 0xFFFF);
+    uint16_t target_addr = (e->label_addrs && target_ip < e->prog->code_len)
+                               ? e->label_addrs[target_ip]
+                               : e->load_addr;
+    return (uint8_t)(target_addr & 0xFF);
+  }
+  if ((arg & 0xF0000) == 0xC0000) {
+    uint16_t target_ip = (uint16_t)(arg & 0xFFFF);
+    uint16_t target_addr = (e->label_addrs && target_ip < e->prog->code_len)
+                               ? e->label_addrs[target_ip]
+                               : e->load_addr;
+    return (uint8_t)((target_addr >> 8) & 0xFF);
+  }
   if ((arg & 0xF0000) == 0xA0000) {
     int f_idx = arg & 0xFF;
     int delta = (arg >> 8) & 0xFF;
@@ -286,6 +306,9 @@ static uint16_t resolve_arg_word(const CxCEmitter *e, int32_t arg) {
     return (e->label_addrs && target_ip < e->prog->code_len)
                ? e->label_addrs[target_ip]
                : e->load_addr;
+  }
+  if ((arg & 0xF0000) == 0xD0000) {
+    return (uint16_t)(e->load_addr + 3);
   }
   if ((arg & 0xF0000) == 0xA0000) {
     int f_idx = arg & 0xFF;
@@ -319,6 +342,10 @@ static void format_step_asm(const CxCEmitter *e, int32_t arg,
       fprintf(fp, "        %-7s #<STR_%04X\n", mnem, arg & 0xFFFF);
     } else if ((arg & 0xF0000) == 0x80000) {
       fprintf(fp, "        %-7s #>STR_%04X\n", mnem, arg & 0xFFFF);
+    } else if ((arg & 0xF0000) == 0xB0000) {
+      fprintf(fp, "        %-7s #<L_%04X\n", mnem, arg & 0xFFFF);
+    } else if ((arg & 0xF0000) == 0xC0000) {
+      fprintf(fp, "        %-7s #>L_%04X\n", mnem, arg & 0xFFFF);
     } else {
       fprintf(fp, "        %-7s #%d\n", mnem, arg & 0xFF);
     }
@@ -376,6 +403,8 @@ static void format_step_asm(const CxCEmitter *e, int32_t arg,
       fprintf(fp, "        %-7s pkt_base + %d\n", mnem, arg & 0xFFFF);
     } else if ((arg & 0xF0000) == 0x60000) {
       fprintf(fp, "        %-7s L_%04X\n", mnem, arg & 0xFFFF);
+    } else if ((arg & 0xF0000) == 0xD0000) {
+      fprintf(fp, "        %-7s rts_tramp\n", mnem);
     } else {
       fprintf(fp, "        %-7s $%04X\n", mnem, (uint16_t)arg);
     }
@@ -418,7 +447,13 @@ static void emit_step(CxCEmitter *e, uint8_t op, int32_t arg) {
       e->used_eval_mask |= (uint8_t)(1u << t_idx);
     }
   }
-  if (tag == 0x10000 || tag == 0x20000 || tag == 0x30000 || tag == 0xA0000) {
+  /* NOTE: 0x10000 (t-regs) live in ZP at zp_t0/zp_t1 -- promoting them to ABS
+   * wastes 1 byte + 1 cycle per access for no benefit, and the asm listing
+   * (which prints the ZP form) then understates the binary. Only genuinely
+   * non-ZP tags need promotion: r-file 0x20000, packet 0x30000, tables 0xA0000.
+   * Rockwell bit ops (RMB/SMB/BBR/BBS) have no ABS form and are never promoted
+   * (promote_zp_to_abs rejects them via the mnemonic check). */
+  if (tag == 0x20000 || tag == 0x30000 || tag == 0xA0000) {
     op = promote_zp_to_abs(op);
   }
 
@@ -430,17 +465,23 @@ static void emit_step(CxCEmitter *e, uint8_t op, int32_t arg) {
     return;
   }
   if (e->mode == EMIT_BIN) {
-    if (e->bin)
+    if (e->cap && e->sz >= e->cap)
+      e->overflow = 1;
+    if (e->bin && !e->overflow)
       e->bin[e->sz] = op;
     e->sz++;
     if (bytes == 2) {
       uint8_t b8 = resolve_arg_byte(e, arg, info->mode);
-      if (e->bin)
+      if (e->cap && e->sz >= e->cap)
+        e->overflow = 1;
+      if (e->bin && !e->overflow)
         e->bin[e->sz] = b8;
       e->sz++;
     } else if (bytes == 3) {
       uint16_t b16 = resolve_arg_word(e, arg);
-      if (e->bin) {
+      if (e->cap && e->sz + 1 >= e->cap)
+        e->overflow = 1;
+      if (e->bin && !e->overflow) {
         e->bin[e->sz] = (uint8_t)(b16 & 0xFF);
         e->bin[e->sz + 1] = (uint8_t)((b16 >> 8) & 0xFF);
       }
@@ -465,10 +506,17 @@ static void ir_nop(CxCEmitter *e, const CxCInstr *in) {
 }
 
 static void ir_load_imm(CxCEmitter *e, const CxCInstr *in) {
-  emit_step(e, 0xA9, ARG_IMM_LO(in->imm_or_offset));
-  emit_step(e, 0x85, ARG_T_LO(in->r_dst));
-  emit_step(e, 0xA9, ARG_IMM_HI(in->imm_or_offset));
-  emit_step(e, 0x85, ARG_T_HI(in->r_dst));
+  if (in->r_src == 1) {
+    emit_step(e, 0xA9, ARG_LABEL_LO(in->imm_or_offset));
+    emit_step(e, 0x85, ARG_T_LO(in->r_dst));
+    emit_step(e, 0xA9, ARG_LABEL_HI(in->imm_or_offset));
+    emit_step(e, 0x85, ARG_T_HI(in->r_dst));
+  } else {
+    emit_step(e, 0xA9, ARG_IMM_LO(in->imm_or_offset));
+    emit_step(e, 0x85, ARG_T_LO(in->r_dst));
+    emit_step(e, 0xA9, ARG_IMM_HI(in->imm_or_offset));
+    emit_step(e, 0x85, ARG_T_HI(in->r_dst));
+  }
 }
 
 static void emit_zero_mem(CxCEmitter *e, int32_t arg) {
@@ -672,7 +720,7 @@ static void ir_shr(CxCEmitter *e, const CxCInstr *in) {
 static void ir_cmp_eq(CxCEmitter *e, const CxCInstr *in) {
   emit_step(e, 0xA5, ARG_T_LO(in->r_dst));
   emit_step(e, 0xC5, ARG_T_LO(in->r_src));
-  emit_step(e, 0xD0, 0x0C);
+  emit_step(e, 0xD0, 0x0A);
   emit_step(e, 0xA5, ARG_T_HI(in->r_dst));
   emit_step(e, 0xC5, ARG_T_HI(in->r_src));
   emit_step(e, 0xD0, 0x04);
@@ -686,7 +734,7 @@ static void ir_cmp_eq(CxCEmitter *e, const CxCInstr *in) {
 static void ir_cmp_ne(CxCEmitter *e, const CxCInstr *in) {
   emit_step(e, 0xA5, ARG_T_LO(in->r_dst));
   emit_step(e, 0xC5, ARG_T_LO(in->r_src));
-  emit_step(e, 0xD0, 0x0C);
+  emit_step(e, 0xD0, 0x0A);
   emit_step(e, 0xA5, ARG_T_HI(in->r_dst));
   emit_step(e, 0xC5, ARG_T_HI(in->r_src));
   emit_step(e, 0xD0, 0x04);
@@ -1260,6 +1308,14 @@ static void ir_call_internal(CxCEmitter *e, const CxCInstr *in) {
   emit_step(e, 0x20, ARG_LABEL(in->imm_or_offset));
 }
 
+static void ir_call_ind(CxCEmitter *e, const CxCInstr *in) {
+  emit_step(e, 0xA5, ARG_T_LO(in->r_dst));
+  emit_step(e, 0x85, ARG_ZP_PTR_LO);
+  emit_step(e, 0xA5, ARG_T_HI(in->r_dst));
+  emit_step(e, 0x85, ARG_ZP_PTR_HI);
+  emit_step(e, 0x20, ARG_RTS_TRAMP);
+}
+
 static void ir_call_sys(CxCEmitter *e, const CxCInstr *in) {
   bool is_tail = (e->ip + 1 < e->prog->code_len &&
                   e->prog->code[e->ip + 1].opcode == OP_RET);
@@ -1455,6 +1511,7 @@ static const IRStepHandler g_ir_handlers[OP_COUNT] = {
     [OP_SET_CPUREG] = ir_set_cpureg,
     [OP_LOAD_STR] = ir_load_str,
     [OP_CALL_INTERNAL] = ir_call_internal,
+    [OP_CALL_IND] = ir_call_ind,
     [OP_CALL_SYS] = ir_call_sys,
     [OP_RET] = ir_ret,
     [OP_YIELD] = ir_nop,
@@ -1711,6 +1768,15 @@ static void emit_ir_instruction(CxCEmitter *e, const CxCProgram *prog, int ip) {
     bool is_u8 = (in->r_src == 1);
 
     if (prev->opcode == OP_LOAD_IMM) {
+      if (prev->r_src == 1) {
+        emit_step(e, 0xA9, ARG_LABEL_LO(prev->imm_or_offset));
+        emit_step(e, 0x85, ARG_R_OFF(off));
+        if (!is_u8) {
+          emit_step(e, 0xA9, ARG_LABEL_HI(prev->imm_or_offset));
+          emit_step(e, 0x85, ARG_R_OFF(off + 1));
+        }
+        return;
+      }
       uint8_t lo = (uint8_t)(prev->imm_or_offset & 0xFFu);
       uint8_t hi = (uint8_t)((prev->imm_or_offset >> 8) & 0xFFu);
       if (lo == 0) {
@@ -1883,7 +1949,8 @@ static uint16_t get_table_init_len(const CxCProgram *prog) {
 static void emit_asm_string_constant(FILE *fp, const char *s) {
   bool has_special = false;
   for (const char *p = s; *p; p++) {
-    if ((unsigned char)*p < 32 || (unsigned char)*p > 126 || *p == '"' || *p == '\\') {
+    if ((unsigned char)*p < 32 || (unsigned char)*p > 126 || *p == '"' ||
+        *p == '\\') {
       has_special = true;
       break;
     }
@@ -1894,11 +1961,14 @@ static void emit_asm_string_constant(FILE *fp, const char *s) {
   }
   fprintf(fp, "        .byte ");
   for (size_t j = 0; s[j]; j++) {
-    if (j > 0) fprintf(fp, ", ");
+    if (j > 0)
+      fprintf(fp, ", ");
     fprintf(fp, "$%02X", (unsigned char)s[j]);
   }
-  if (s[0]) fprintf(fp, ", $00\n");
-  else fprintf(fp, "$00\n");
+  if (s[0])
+    fprintf(fp, ", $00\n");
+  else
+    fprintf(fp, "$00\n");
 }
 
 static int emit_6502_assembly(const CxCProgram *prog,
@@ -1994,7 +2064,9 @@ static int emit_6502_assembly(const CxCProgram *prog,
   }
 
   if (data_mode == CXC_DATA_FRONT) {
-    fprintf(fp, "        JMP     %s\n\n", entry_func);
+    fprintf(fp, "        JMP     %s\n", entry_func);
+    fprintf(fp, "rts_tramp:\n");
+    fprintf(fp, "        LDA     zp_ptr\n        BNE     @rts_ok\n        DEC     zp_ptr_h\n@rts_ok:\n        DEC     zp_ptr\n        LDA     zp_ptr_h\n        PHA\n        LDA     zp_ptr\n        PHA\n        RTS\n\n");
     if (prog->str_count > 0) {
       fprintf(fp, "; --- String Constants Table (Front-Packed) ---\n");
       for (int i = 0; i < prog->str_count; i++) {
@@ -2034,8 +2106,14 @@ static int emit_6502_assembly(const CxCProgram *prog,
             } else {
               fprintf(fp, "        .word ");
               for (int t = 0; t < f->table_len; t++) {
-                fprintf(fp, "%s$%04X", (t > 0) ? ", " : "",
-                        (uint16_t)(f->table_data[t] & 0xFFFF));
+                int32_t rv = f->table_data[t];
+                if ((uint32_t)rv & CXC_TBL_FUNC_TAG) {
+                  fprintf(fp, "%sL_%04X", (t > 0) ? ", " : "",
+                          (uint16_t)((uint32_t)rv & 0xFFFFu));
+                } else {
+                  fprintf(fp, "%s$%04X", (t > 0) ? ", " : "",
+                          (uint16_t)(rv & 0xFFFFu));
+                }
               }
               fprintf(fp, "\n");
             }
@@ -2046,7 +2124,9 @@ static int emit_6502_assembly(const CxCProgram *prog,
     }
   } else {
     /* CXC_DATA_END (default) */
-    fprintf(fp, "        JMP     %s\n\n", entry_func);
+    fprintf(fp, "        JMP     %s\n", entry_func);
+    fprintf(fp, "rts_tramp:\n");
+    fprintf(fp, "        LDA     zp_ptr\n        BNE     @rts_ok\n        DEC     zp_ptr_h\n@rts_ok:\n        DEC     zp_ptr\n        LDA     zp_ptr_h\n        PHA\n        LDA     zp_ptr\n        PHA\n        RTS\n\n");
   }
 
   CxCEmitter emit;
@@ -2062,6 +2142,7 @@ static int emit_6502_assembly(const CxCProgram *prog,
   /* Emit Code Sequence via Jump Table */
   for (int ip = 0; ip < prog->code_len; ip++) {
     emit.ip = ip;
+    bool is_fn_entry = false;
 
     /* Print step function label if a function starts at this IP */
     for (int s = 0; s < prog->symbols.count; s++) {
@@ -2069,10 +2150,11 @@ static int emit_6502_assembly(const CxCProgram *prog,
           prog->symbols.symbols[s].func_entry_ip == ip) {
         fprintf(fp, "\n; --- Step Function: %s ---\n%s:\n",
                 prog->symbols.symbols[s].name, prog->symbols.symbols[s].name);
+        is_fn_entry = true;
       }
     }
 
-    if (get_6502_instr_len(&prog->code[ip], prog, ip) > 0) {
+    if (is_fn_entry || get_6502_instr_len(&prog->code[ip], prog, ip) > 0) {
       fprintf(fp, "L_%04X:\n", ip);
     }
 
@@ -2115,6 +2197,19 @@ static int emit_6502_assembly(const CxCProgram *prog,
   return 1;
 }
 
+static uint16_t resolve_table_word(const CxCProgram *prog,
+                                   const uint16_t *label_addrs,
+                                   int32_t raw_val) {
+  if ((uint32_t)raw_val & CXC_TBL_FUNC_TAG) {
+    uint16_t ip = (uint16_t)((uint32_t)raw_val & 0xFFFFu);
+    if (label_addrs && prog && ip < prog->code_len) {
+      return label_addrs[ip];
+    }
+    return prog ? (prog->org ? prog->org : 0x0800u) : 0x0800u;
+  }
+  return (uint16_t)(raw_val & 0xFFFFu);
+}
+
 static int emit_6502_binary(const CxCProgram *prog, const char *output_path,
                             uint16_t load_addr, const char *target_inc,
                             bool is_cxb) {
@@ -2146,8 +2241,9 @@ static int emit_6502_binary(const CxCProgram *prog, const char *output_path,
 
   /* Pass 1: Compute Layout, String Offsets, Table Offsets, Label Addresses, and
    * RAM Packet Frame */
-  uint16_t tramp_len = 3 + get_table_init_len(prog);
-  uint16_t cur_addr = load_addr + tramp_len;
+  uint16_t tramp_len = 18 + get_table_init_len(prog);
+  uint32_t cur_addr = (uint32_t)load_addr + tramp_len;
+
   uint16_t code_base = 0;
   uint16_t str_base = 0;
 
@@ -2199,14 +2295,44 @@ static int emit_6502_binary(const CxCProgram *prog, const char *output_path,
   uint16_t eval_base = zp_t0;
   uint16_t bss_size = pkt_size;
 
+  /* Pass-1 image size in 32 bits: the old uint16_t cur_addr wrapped past 64KB
+   * and the writes below walked off the 64KB stack bin[] (the -o segfault). */
+  uint32_t need = cur_addr - (uint32_t)load_addr;
+  if (need > 65536u) {
+    fprintf(stderr,
+            "[cxc 6502 error] Binary image (%u bytes) exceeds 64KB buffer!\n",
+            need);
+    return 0;
+  }
+  if (!prog->is_rom && (uint32_t)load_addr + need > 0x10000u) {
+    fprintf(
+        stderr,
+        "[cxc 6502 error] Binary footprint ($%04X..$%04X, %u bytes) exceeds "
+        "64KB address space!\n",
+        load_addr, (uint16_t)(load_addr + need - 1), need);
+    return 0;
+  }
+
   /* Pass 2: Emit Code Sequence via Jump Table */
-  /* Header Trampoline: JMP entry_addr */
+  /* Header Trampoline (18 bytes):
+   *   load_addr + 0: JMP entry_addr (3B)
+   *   load_addr + 3: rts_tramp (15B: dec zp_ptr, push hi/lo, RTS) */
   uint16_t entry_addr = (prog->entry_ip < prog->code_len)
                             ? label_addrs[prog->entry_ip]
                             : code_base;
   bin[sz++] = 0x4C;
   bin[sz++] = (uint8_t)(entry_addr & 0xFF);
   bin[sz++] = (uint8_t)((entry_addr >> 8) & 0xFF);
+
+  bin[sz++] = 0xA5; bin[sz++] = zp_ptr;
+  bin[sz++] = 0xD0; bin[sz++] = 0x02;
+  bin[sz++] = 0xC6; bin[sz++] = (uint8_t)(zp_ptr + 1);
+  bin[sz++] = 0xC6; bin[sz++] = zp_ptr;
+  bin[sz++] = 0xA5; bin[sz++] = (uint8_t)(zp_ptr + 1);
+  bin[sz++] = 0x48;
+  bin[sz++] = 0xA5; bin[sz++] = zp_ptr;
+  bin[sz++] = 0x48;
+  bin[sz++] = 0x60;
 
   if (data_mode == CXC_DATA_FRONT) {
     for (int i = 0; i < prog->str_count; i++) {
@@ -2222,8 +2348,10 @@ static int emit_6502_binary(const CxCProgram *prog, const char *output_path,
           if (f->elem_size == 1) {
             bin[sz++] = (uint8_t)(f->table_data[t] & 0xFF);
           } else {
-            bin[sz++] = (uint8_t)(f->table_data[t] & 0xFF);
-            bin[sz++] = (uint8_t)((f->table_data[t] >> 8) & 0xFF);
+            uint16_t wval =
+                resolve_table_word(prog, label_addrs, f->table_data[t]);
+            bin[sz++] = (uint8_t)(wval & 0xFF);
+            bin[sz++] = (uint8_t)((wval >> 8) & 0xFF);
           }
         }
       }
@@ -2235,6 +2363,7 @@ static int emit_6502_binary(const CxCProgram *prog, const char *output_path,
   emit.mode = EMIT_BIN;
   emit.bin = bin;
   emit.sz = sz;
+  emit.cap = sizeof(bin);
   emit.prog = prog;
   emit.label_addrs = label_addrs;
   emit.str_offsets = str_offsets;
@@ -2268,12 +2397,23 @@ static int emit_6502_binary(const CxCProgram *prog, const char *output_path,
           if (f->elem_size == 1) {
             bin[sz++] = (uint8_t)(f->table_data[t] & 0xFF);
           } else {
-            bin[sz++] = (uint8_t)(f->table_data[t] & 0xFF);
-            bin[sz++] = (uint8_t)((f->table_data[t] >> 8) & 0xFF);
+            uint16_t wval =
+                resolve_table_word(prog, label_addrs, f->table_data[t]);
+            bin[sz++] = (uint8_t)(wval & 0xFF);
+            bin[sz++] = (uint8_t)((wval >> 8) & 0xFF);
           }
         }
       }
     }
+  }
+
+  if (emit.overflow || sz > sizeof(bin)) {
+    fprintf(
+        stderr,
+        "[cxc 6502 error] Pass-2 emission (%zu bytes) overran Pass-1 layout "
+        "(%u bytes): length mismatch, image discarded.\n",
+        sz, need);
+    return 0;
   }
 
   FILE *fp = fopen(output_path, "wb");
@@ -2289,7 +2429,8 @@ static int emit_6502_binary(const CxCProgram *prog, const char *output_path,
             ? prog->machine
             : "cxcm";
     size_t plen = strlen(prof);
-    if (plen > 4) plen = 4;
+    if (plen > 4)
+      plen = 4;
     memcpy(hdr.profile, prof, plen);
     hdr.load_addr = load_addr;
     hdr.exec_addr = entry_addr;

@@ -2,6 +2,23 @@
 
 All notable changes to the CxC High-Level Assembler (HLA), optimizing compiler, and 6502/65C02 execution engine are documented here.
 
+## [2.11.8] - 2026-12-07
+### Added
+- **Symbolic Jump Tables & Indirect Dispatch (`OP_CALL_IND`, `CXC_TBL_FUNC_TAG`, `rts_tramp`)**:
+  - Tagged `a:step_name` entries in `table:w` initializers (`parse_table_elements` and `apply_table_fixups_for_func`) with `CXC_TBL_FUNC_TAG`.
+  - Marked scalar `a:fn` loads (`OP_LOAD_IMM` with `r_src = 1`) and resolved both indexed (`OP_VEC[idx]();`) and scalar (`fp();`) indirect calls via `OP_CALL_IND` in VM and 6502 backend (`zp_ptr` + 15-byte `rts_tramp` trampoline).
+- **Large-Script Host Tooling (`v2.11.7` Sync)**: Added `apps/cxcbasic.cxc`, `lib/termio.cxc`, `docs/HOST_TOOLS.md`, and updated `examples/tetris.cxc`.
+
+### Changed
+- **Expanded Compiler Limits (`include/cxc.h`, `include/cxc_packet.h`, `include/cxc_symbols.h`)**: Raised `CXC_MAX_PACKET_FIELDS` (`32 -> 256`), `CXC_MAX_SYMBOLS` (`256 -> 1024`), and `CXC_MAX_CODE_SIZE` (`4096 -> 16384`) with explicit overflow diagnostics.
+- **Parser Parameter Retention (`src/cxc_parser.c`)**: Preserved implicit globals created inside parameterized `step` bodies across parameter scope cleanup.
+
+### Fixed
+- **6502 Zero-Page & Overflow Fixes (`src/cxc_target_6502.c`)**:
+  - Stopped promoting `0x10000` (`zp_t0`/`zp_t1`) operands to 3-byte ABS addressing and updated `ir_cmp_eq` / `ir_cmp_ne` relative branch offsets (`0x0C -> 0x0A`).
+  - Added 32-bit `cur_addr` and 64 KB `bin[]` capacity guard (`emit.cap`, `emit.overflow`).
+- **Optimizer Indirect Target Safety (`src/cxc_optimizer.c`)**: Guarded `OP_LOAD_IMM (r_src==1)` from constant folding, seeded DCE reachability from `CXC_TBL_FUNC_TAG` / `OP_LOAD_IMM (r_src==1)` / `is_referenced`, and remapped indirect targets in `cxc_opt_pass_compact_nops`.
+
 ## [2.11.5] - 2026-11-15
 ### Fixed
 - **Multi-Line String Literal Scanner Defect**: Resolved string scanner defect inherited from line-scripting ancestry where the lexer aborted upon reaching raw physical newlines (`peek(lexer) != '\n'`). The lexer now scans across newlines until the closing quote while maintaining exact line and column tracking via `advance()`.

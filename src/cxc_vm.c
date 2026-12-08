@@ -371,6 +371,15 @@ int cxc_vm_run_ip(const CxCProgram *prog, uint8_t *ram, int entry_ip, bool verbo
                 break;
             }
 
+            case OP_CALL_IND: {
+                uint16_t target = (uint16_t)(vm.regs[in->r_dst] & 0xFFFFu);
+                if (vm.sp < 128 && target < (uint16_t)prog->code_len) {
+                    vm.call_stack[vm.sp++] = vm.ip;
+                    vm.ip = target;
+                }
+                break;
+            }
+
             case OP_CALL_SYS: {
                 uint16_t coord = in->imm_or_offset;
                 if (1) {

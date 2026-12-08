@@ -1,6 +1,6 @@
 # CxC (Sexy) — High-Level Assembler (HLA), 6502/65C02 Compiler & Virtual Architecture
 
-**Specification:** CxC Language Reference v2.11.5  
+**Specification:** CxC Language Reference v2.11.8  
 **Target Architecture:** MOS 6502 (NMOS) / MOS 65C02 (CMOS) / CxC Virtual Machine (`cxcm`)  
 **Distribution:** Standalone C99 Edition (Zero External Dependencies)  
 
@@ -21,6 +21,8 @@
 - **Native Swap Operator (`<=>`)**: Directly exchange values between CPU registers, variables, or memory pointers in a single statement (`_A <=> _X;`, `v1 <=> v2;`, `*b:p1 <=> *b:p2;`).
 - **Structured Packet Tables & Arrays**: Declare structured data types (`packet Point { b:x, b:y }`), instantiate tables in ROM (`table Point enemies[4] = [ ... ];`), or arrays in RAM (`packet Point pts[4];`), accessing members via dot syntax (`pts[1].x = 15;`).
 - **Self-Describing CXB Container Format**: 16-byte header with target machine profile validation (`cxcm`), load address, execution entry point, and autorun flags.
+- **Symbolic Jump Tables & Indirect Calls**: First-class function-pointer tables (`table:w OP_VEC = [ a:fn_a, a:fn_b ];`), scalar function pointers (`w:fp = a:fn;`), and indirect dispatch (`OP_VEC[idx]();`, `fp();`) via `OP_CALL_IND` and 6502 `rts_tramp`.
+- **Expanded Large-Program Limits**: Supports up to 256 packet fields, 1024 symbols, and 16384 IR instructions with explicit overflow diagnostics and 64 KB binary capacity guard.
 - **Dedicated MOS 6502/65C02 Emitter**: Direct generation of cycle-timed assembly (`.s`), flat binaries (`.bin`), and containerized executables (`.cxb`).
 
 ---
@@ -29,6 +31,7 @@
 
 All major tools in the CxC ecosystem are self-hosted and written in CxC:
 
+- **`cxcbasic.cxc`**: Interactive BASIC interpreter & large-program showcase (`~58 KB` 65C02 binary).
 - **`cxcmachine.cxc`**: 14K Virtual Machine Hypervisor featuring dual 64K segments, 1KB low-memory system page (ZP, stack, dual 256-byte input/output ring buffers), 50KB unbroken user RAM, 1KB MMIO device window, and 12KB ROM space. Bridges guest I/O directly to native host VM routines.
 - **`cxcrom.cxb`**: 12KB System ROM featuring **CxCMon** (Wozmon-inspired minimalist monitor at `$FF00`), hardware vectors, and hypervisor MMIO drivers.
 - **`cxc-c.cxc`**: Native Small-C compiler written in CxC, compiling Small-C code into 65C02 machine code.
