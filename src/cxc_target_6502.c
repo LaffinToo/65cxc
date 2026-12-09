@@ -1518,31 +1518,53 @@ static const IRStepHandler g_ir_handlers[OP_COUNT] = {
     [OP_HALT] = ir_halt,
     [OP_SWAP] = ir_swap};
 
+static const CxCProgram *s_bt_prog = NULL;
+static int s_bt_len = -1;
+static uint8_t s_bt_map[CXC_MAX_CODE_SIZE];
+
+static void invalidate_branch_target_cache(void) {
+  s_bt_prog = NULL;
+  s_bt_len = -1;
+}
+
 static bool is_branch_target_6502(const CxCProgram *prog, int target_ip) {
-  if (!prog)
+  if (!prog || target_ip < 0 || target_ip >= prog->code_len)
     return false;
-  if (prog->entry_ip == target_ip)
-    return true;
-  for (int s = 0; s < prog->symbols.count; s++) {
-    if (prog->symbols.symbols[s].type == SYM_FUNC &&
-        prog->symbols.symbols[s].func_entry_ip == target_ip) {
-      return true;
+  if (s_bt_prog != prog || s_bt_len != prog->code_len) {
+    memset(s_bt_map, 0, (size_t)prog->code_len);
+    if (prog->entry_ip >= 0 && prog->entry_ip < prog->code_len)
+      s_bt_map[prog->entry_ip] = 1;
+    for (int s = 0; s < prog->symbols.count; s++) {
+      if (prog->symbols.symbols[s].type == SYM_FUNC) {
+        int f_ip = prog->symbols.symbols[s].func_entry_ip;
+        if (f_ip >= 0 && f_ip < prog->code_len)
+          s_bt_map[f_ip] = 1;
+      }
     }
-  }
-  for (int i = 0; i < prog->code_len; i++) {
-    const CxCInstr *in = &prog->code[i];
-    if (in->opcode == OP_JMP || in->opcode == OP_JZ || in->opcode == OP_JNZ ||
-        in->opcode == OP_CALL_INTERNAL) {
-      if ((int)in->imm_or_offset == target_ip)
-        return true;
+    for (int i = 0; i < prog->code_len; i++) {
+      const CxCInstr *in = &prog->code[i];
+      if (in->opcode == OP_JMP || in->opcode == OP_JZ || in->opcode == OP_JNZ ||
+          in->opcode == OP_CALL_INTERNAL ||
+          (in->opcode == OP_LOAD_IMM && in->r_src == 1)) {
+        if ((int)in->imm_or_offset < prog->code_len)
+          s_bt_map[in->imm_or_offset] = 1;
+      }
     }
+    s_bt_prog = prog;
+    s_bt_len = prog->code_len;
   }
-  return false;
+  return s_bt_map[target_ip] != 0;
+}
+
+static bool is_ram_scalar_field(const CxCProgram *prog, uint16_t offset) {
+  int delta = 0;
+  int f_idx = find_field_index_by_offset(prog, offset, &delta);
+  return (f_idx < 0 || !prog->packet.fields[f_idx].is_table);
 }
 
 /* [Bypass] 4-instruction fused comparison + conditional jump:
  *   ip+0: OP_LOAD_FIELD  (r_dst=tA, offset=off, r_src=is_u8)
- *   ip+1: OP_LOAD_IMM    (r_dst=tB, imm=val)
+ *   ip+1: OP_LOAD_IMM    (r_dst=tB, imm=val, r_src=0)
  *   ip+2: OP_CMP_EQ / NE (r_dst=tA, r_src=tB)
  *   ip+3: OP_JZ          (r_dst=tA, imm_or_offset=target_ip)
  */
@@ -1557,9 +1579,11 @@ static bool is_cmp_imm_jz_seq(const CxCProgram *prog, int base_ip) {
   const CxCInstr *i1 = &prog->code[base_ip + 1];
   const CxCInstr *i2 = &prog->code[base_ip + 2];
   const CxCInstr *i3 = &prog->code[base_ip + 3];
-  if (i0->opcode != OP_LOAD_FIELD)
+  if (i0->opcode != OP_LOAD_FIELD || (i0->r_src != 0 && i0->r_src != 1))
     return false;
-  if (i1->opcode != OP_LOAD_IMM)
+  if (!is_ram_scalar_field(prog, i0->imm_or_offset))
+    return false;
+  if (i1->opcode != OP_LOAD_IMM || i1->r_src != 0)
     return false;
   if (i2->opcode != OP_CMP_EQ && i2->opcode != OP_CMP_NE)
     return false;
@@ -1573,7 +1597,7 @@ static bool is_cmp_imm_jz_seq(const CxCProgram *prog, int base_ip) {
 
 /* [Bypass] 4-instruction in-place variable ++ / -- sequence:
  *   ip+0: OP_LOAD_FIELD  r_dst=tA, offset=off, r_src=is_u8
- *   ip+1: OP_LOAD_IMM    r_dst=tB, imm=1
+ *   ip+1: OP_LOAD_IMM    r_dst=tB, imm=1, r_src=0
  *   ip+2: OP_ADD / SUB   r_dst=tA, r_src=tB
  *   ip+3: OP_STORE_FIELD r_dst=tA, offset=off, r_src=is_u8
  */
@@ -1588,9 +1612,11 @@ static bool is_var_incdec_seq(const CxCProgram *prog, int base_ip) {
   const CxCInstr *i1 = &prog->code[base_ip + 1];
   const CxCInstr *i2 = &prog->code[base_ip + 2];
   const CxCInstr *i3 = &prog->code[base_ip + 3];
-  if (i0->opcode != OP_LOAD_FIELD)
+  if (i0->opcode != OP_LOAD_FIELD || (i0->r_src != 0 && i0->r_src != 1))
     return false;
-  if (i1->opcode != OP_LOAD_IMM || i1->imm_or_offset != 1)
+  if (!is_ram_scalar_field(prog, i0->imm_or_offset))
+    return false;
+  if (i1->opcode != OP_LOAD_IMM || i1->r_src != 0 || i1->imm_or_offset != 1)
     return false;
   if (i2->opcode != OP_ADD && i2->opcode != OP_SUB)
     return false;
@@ -1604,8 +1630,88 @@ static bool is_var_incdec_seq(const CxCProgram *prog, int base_ip) {
   return true;
 }
 
+/* [Bypass] 4-instruction direct var = src +/- imm sequence */
+static bool is_var_addsub_imm_store_seq(const CxCProgram *prog, int base_ip) {
+  if (!prog || base_ip < 0 || base_ip + 3 >= prog->code_len)
+    return false;
+  if (is_branch_target_6502(prog, base_ip + 1) ||
+      is_branch_target_6502(prog, base_ip + 2) ||
+      is_branch_target_6502(prog, base_ip + 3))
+    return false;
+  if (is_cmp_imm_jz_seq(prog, base_ip) || is_var_incdec_seq(prog, base_ip))
+    return false;
+  const CxCInstr *i0 = &prog->code[base_ip];
+  const CxCInstr *i1 = &prog->code[base_ip + 1];
+  const CxCInstr *i2 = &prog->code[base_ip + 2];
+  const CxCInstr *i3 = &prog->code[base_ip + 3];
+  if (i0->opcode != OP_LOAD_FIELD || (i0->r_src != 0 && i0->r_src != 1))
+    return false;
+  if (!is_ram_scalar_field(prog, i0->imm_or_offset))
+    return false;
+  if (i1->opcode != OP_LOAD_IMM || i1->r_src != 0)
+    return false;
+  if (i2->opcode != OP_ADD && i2->opcode != OP_SUB)
+    return false;
+  if (i3->opcode != OP_STORE_FIELD)
+    return false;
+  if (!is_ram_scalar_field(prog, i3->imm_or_offset))
+    return false;
+  if (i2->r_dst != i0->r_dst || i2->r_src != i1->r_dst ||
+      i2->r_dst == i2->r_src || i3->r_dst != i0->r_dst)
+    return false;
+  return true;
+}
+
+static bool is_absorbed_by_4instr(const CxCProgram *prog, int ip) {
+  for (int d = 0; d <= 3; d++) {
+    int b = ip - d;
+    if (is_cmp_imm_jz_seq(prog, b) || is_var_incdec_seq(prog, b) ||
+        is_var_addsub_imm_store_seq(prog, b))
+      return true;
+  }
+  return false;
+}
+
+/* [Bypass] 3-instruction 8-bit field vs imm8 comparison */
+static bool is_u8_cmp_imm_seq(const CxCProgram *prog, int base_ip) {
+  if (!prog || base_ip < 0 || base_ip + 2 >= prog->code_len)
+    return false;
+  if (is_branch_target_6502(prog, base_ip + 1) ||
+      is_branch_target_6502(prog, base_ip + 2))
+    return false;
+  if (is_absorbed_by_4instr(prog, base_ip) ||
+      is_absorbed_by_4instr(prog, base_ip + 1) ||
+      is_absorbed_by_4instr(prog, base_ip + 2))
+    return false;
+  const CxCInstr *i0 = &prog->code[base_ip];
+  const CxCInstr *i1 = &prog->code[base_ip + 1];
+  const CxCInstr *i2 = &prog->code[base_ip + 2];
+  if (i0->opcode != OP_LOAD_FIELD || i0->r_src != 1)
+    return false;
+  if (!is_ram_scalar_field(prog, i0->imm_or_offset))
+    return false;
+  if (i1->opcode != OP_LOAD_IMM || i1->r_src != 0 || i1->imm_or_offset >= 256)
+    return false;
+  if (i2->opcode < OP_CMP_EQ || i2->opcode > OP_CMP_GE)
+    return false;
+  if (i2->r_dst != i0->r_dst || i2->r_src != i1->r_dst ||
+      i2->r_dst == i2->r_src)
+    return false;
+  return true;
+}
+
+static bool is_absorbed_by_3or4instr(const CxCProgram *prog, int ip) {
+  if (is_absorbed_by_4instr(prog, ip))
+    return true;
+  for (int d = 0; d <= 2; d++) {
+    if (is_u8_cmp_imm_seq(prog, ip - d))
+      return true;
+  }
+  return false;
+}
+
 /* [Bypass] 2-instruction direct store to variable:
- *   ip+0: OP_LOAD_IMM / OP_LOAD_STR / OP_GET_CPUREG (r_dst=tA)
+ *   ip+0: OP_LOAD_IMM / OP_LOAD_STR / OP_GET_CPUREG / OP_LOAD_FIELD (r_dst=tA)
  *   ip+1: OP_STORE_FIELD (r_dst=tA, offset=off, r_src=is_u8)
  */
 static bool is_direct_store_seq(const CxCProgram *prog, int base_ip) {
@@ -1613,14 +1719,21 @@ static bool is_direct_store_seq(const CxCProgram *prog, int base_ip) {
     return false;
   if (is_branch_target_6502(prog, base_ip + 1))
     return false;
-  if (base_ip >= 1 && is_var_incdec_seq(prog, base_ip - 1))
+  if (is_absorbed_by_3or4instr(prog, base_ip) ||
+      is_absorbed_by_3or4instr(prog, base_ip + 1))
     return false;
   const CxCInstr *i0 = &prog->code[base_ip];
   const CxCInstr *i1 = &prog->code[base_ip + 1];
   if (i1->opcode != OP_STORE_FIELD)
     return false;
+  if (!is_ram_scalar_field(prog, i1->imm_or_offset))
+    return false;
   if (i0->opcode == OP_LOAD_IMM || i0->opcode == OP_LOAD_STR ||
       i0->opcode == OP_GET_CPUREG) {
+    return (i0->r_dst == i1->r_dst);
+  }
+  if (i0->opcode == OP_LOAD_FIELD && (i0->r_src == 0 || i0->r_src == 1) &&
+      is_ram_scalar_field(prog, i0->imm_or_offset)) {
     return (i0->r_dst == i1->r_dst);
   }
   return false;
@@ -1635,15 +1748,53 @@ static bool is_direct_peek_seq(const CxCProgram *prog, int base_ip) {
     return false;
   if (is_branch_target_6502(prog, base_ip + 1))
     return false;
-  if (is_var_incdec_seq(prog, base_ip))
+  if (is_absorbed_by_3or4instr(prog, base_ip) ||
+      is_absorbed_by_3or4instr(prog, base_ip + 1))
     return false;
   const CxCInstr *i0 = &prog->code[base_ip];
   const CxCInstr *i1 = &prog->code[base_ip + 1];
-  if (i0->opcode != OP_LOAD_FIELD || i0->r_src == 1)
+  if (i0->opcode != OP_LOAD_FIELD || i0->r_src != 0)
     return false;
   if (i1->opcode != OP_PEEK_U8 && i1->opcode != OP_PEEK_U16)
     return false;
   return (i0->r_dst == i1->r_src);
+}
+
+/* [Bypass] 2-instruction immediate ALU / shift / compare */
+static bool is_imm_op_seq(const CxCProgram *prog, int base_ip) {
+  if (!prog || base_ip < 0 || base_ip + 1 >= prog->code_len)
+    return false;
+  if (is_branch_target_6502(prog, base_ip + 1))
+    return false;
+  if (is_absorbed_by_3or4instr(prog, base_ip) ||
+      is_absorbed_by_3or4instr(prog, base_ip + 1))
+    return false;
+  if (is_direct_store_seq(prog, base_ip) || is_direct_peek_seq(prog, base_ip))
+    return false;
+  const CxCInstr *i0 = &prog->code[base_ip];
+  const CxCInstr *i1 = &prog->code[base_ip + 1];
+  if (i0->opcode != OP_LOAD_IMM || i0->r_src != 0)
+    return false;
+  if (i1->r_src != i0->r_dst || i1->r_dst == i0->r_dst)
+    return false;
+  switch (i1->opcode) {
+  case OP_ADD:
+  case OP_SUB:
+  case OP_AND:
+  case OP_OR:
+  case OP_XOR:
+  case OP_SHL:
+  case OP_SHR:
+  case OP_CMP_EQ:
+  case OP_CMP_NE:
+  case OP_CMP_LT:
+  case OP_CMP_LE:
+  case OP_CMP_GT:
+  case OP_CMP_GE:
+    return true;
+  default:
+    return false;
+  }
 }
 
 static void emit_ir_instruction(CxCEmitter *e, const CxCProgram *prog, int ip) {
@@ -1755,6 +1906,85 @@ static void emit_ir_instruction(CxCEmitter *e, const CxCProgram *prog, int ip) {
     return;
   }
 
+  /* 1b. Skip / emit 4-instruction direct var = src +/- imm */
+  if (is_var_addsub_imm_store_seq(prog, ip) ||
+      (ip >= 1 && is_var_addsub_imm_store_seq(prog, ip - 1)) ||
+      (ip >= 2 && is_var_addsub_imm_store_seq(prog, ip - 2))) {
+    return;
+  }
+  if (ip >= 3 && is_var_addsub_imm_store_seq(prog, ip - 3)) {
+    const CxCInstr *i0 = &prog->code[ip - 3];
+    const CxCInstr *i1 = &prog->code[ip - 2];
+    const CxCInstr *i2 = &prog->code[ip - 1];
+    uint16_t src_off = i0->imm_or_offset;
+    uint16_t dst_off = in->imm_or_offset;
+    uint16_t imm = i1->imm_or_offset;
+    bool src_u8 = (i0->r_src == 1);
+    bool dst_u8 = (in->r_src == 1);
+    bool is_add = (i2->opcode == OP_ADD);
+
+    emit_step(e, is_add ? 0x18 : 0x38, 0); /* CLC / SEC */
+    emit_step(e, 0xA5, ARG_R_OFF(src_off));
+    emit_step(e, is_add ? 0x69 : 0xE9, ARG_IMM_LO(imm));
+    emit_step(e, 0x85, ARG_R_OFF(dst_off));
+    if (!dst_u8) {
+      if (src_u8) {
+        emit_step(e, 0xA9, 0x00);
+      } else {
+        emit_step(e, 0xA5, ARG_R_OFF(src_off + 1));
+      }
+      emit_step(e, is_add ? 0x69 : 0xE9, ARG_IMM_HI(imm));
+      emit_step(e, 0x85, ARG_R_OFF(dst_off + 1));
+    }
+    return;
+  }
+
+  /* 1c. Skip / emit 3-instruction 8-bit field vs imm8 comparison */
+  if (is_u8_cmp_imm_seq(prog, ip) ||
+      (ip >= 1 && is_u8_cmp_imm_seq(prog, ip - 1))) {
+    return;
+  }
+  if (ip >= 2 && is_u8_cmp_imm_seq(prog, ip - 2)) {
+    const CxCInstr *i0 = &prog->code[ip - 2];
+    const CxCInstr *i1 = &prog->code[ip - 1];
+    uint16_t off = i0->imm_or_offset;
+    uint16_t imm = i1->imm_or_offset;
+    uint8_t dst = i0->r_dst;
+    uint8_t branch_true = (e->prog->cpu_model == 1) ? 0xF0 : 0x80;
+    uint8_t branch_false = (e->prog->cpu_model == 1) ? 0xD0 : 0x80;
+
+    if (in->opcode == OP_CMP_GT || in->opcode == OP_CMP_LE) {
+      emit_step(e, 0xA9, ARG_IMM_LO(imm));
+      emit_step(e, 0xC5, ARG_R_OFF(off));
+      emit_step(e, (in->opcode == OP_CMP_GT) ? 0x90 : 0xB0, 0x04);
+      emit_step(e, 0xA9, 0x00);
+      emit_step(e, branch_true, 0x02);
+      emit_step(e, 0xA9, 0x01);
+    } else if (in->opcode == OP_CMP_EQ) {
+      emit_step(e, 0xA5, ARG_R_OFF(off));
+      emit_step(e, 0xC9, ARG_IMM_LO(imm));
+      emit_step(e, 0xD0, 0x04);
+      emit_step(e, 0xA9, 0x01);
+      emit_step(e, branch_false, 0x02);
+      emit_step(e, 0xA9, 0x00);
+    } else {
+      uint8_t br = 0xD0; /* NE */
+      if (in->opcode == OP_CMP_LT)
+        br = 0x90; /* BCC */
+      else if (in->opcode == OP_CMP_GE)
+        br = 0xB0; /* BCS */
+      emit_step(e, 0xA5, ARG_R_OFF(off));
+      emit_step(e, 0xC9, ARG_IMM_LO(imm));
+      emit_step(e, br, 0x04);
+      emit_step(e, 0xA9, 0x00);
+      emit_step(e, branch_true, 0x02);
+      emit_step(e, 0xA9, 0x01);
+    }
+    emit_step(e, 0x85, ARG_T_LO(dst));
+    emit_zero_mem(e, ARG_T_HI(dst));
+    return;
+  }
+
   /* 2. Skip instructions absorbed into a 2-instruction direct store or direct
    * peek */
   if (is_direct_store_seq(prog, ip) || is_direct_peek_seq(prog, ip)) {
@@ -1804,6 +2034,20 @@ static void emit_ir_instruction(CxCEmitter *e, const CxCProgram *prog, int ip) {
       if (!is_u8) {
         emit_step(e, 0xA9, ARG_STR_HI(prev->imm_or_offset));
         emit_step(e, 0x85, ARG_R_OFF(off + 1));
+      }
+      return;
+    }
+
+    if (prev->opcode == OP_LOAD_FIELD) {
+      emit_step(e, 0xA5, ARG_R_OFF(prev->imm_or_offset));
+      emit_step(e, 0x85, ARG_R_OFF(off));
+      if (!is_u8) {
+        if (prev->r_src == 1) {
+          emit_zero_mem(e, ARG_R_OFF(off + 1));
+        } else {
+          emit_step(e, 0xA5, ARG_R_OFF(prev->imm_or_offset + 1));
+          emit_step(e, 0x85, ARG_R_OFF(off + 1));
+        }
       }
       return;
     }
@@ -1896,6 +2140,196 @@ static void emit_ir_instruction(CxCEmitter *e, const CxCProgram *prog, int ip) {
       emit_step(e, 0x85, ARG_T_HI(in->r_dst));
     }
     return;
+  }
+
+  /* 3. Skip / emit 2-instruction immediate ALU / shift / compare */
+  if (is_imm_op_seq(prog, ip)) {
+    return;
+  }
+  if (ip >= 1 && is_imm_op_seq(prog, ip - 1)) {
+    const CxCInstr *prev = &prog->code[ip - 1];
+    uint16_t val = prev->imm_or_offset;
+    uint8_t dst = in->r_dst;
+    uint8_t branch_true = (e->prog->cpu_model == 1) ? 0xF0 : 0x80;
+    uint8_t branch_false = (e->prog->cpu_model == 1) ? 0xD0 : 0x80;
+
+    switch (in->opcode) {
+    case OP_AND: {
+      uint8_t lo = (uint8_t)(val & 0xFFu);
+      uint8_t hi = (uint8_t)((val >> 8) & 0xFFu);
+      if (lo == 0) {
+        emit_zero_mem(e, ARG_T_LO(dst));
+      } else if (lo != 0xFF) {
+        emit_step(e, 0xA5, ARG_T_LO(dst));
+        emit_step(e, 0x29, ARG_IMM_LO(val));
+        emit_step(e, 0x85, ARG_T_LO(dst));
+      }
+      if (hi == 0) {
+        emit_zero_mem(e, ARG_T_HI(dst));
+      } else if (hi != 0xFF) {
+        emit_step(e, 0xA5, ARG_T_HI(dst));
+        emit_step(e, 0x29, ARG_IMM_HI(val));
+        emit_step(e, 0x85, ARG_T_HI(dst));
+      }
+      return;
+    }
+    case OP_OR:
+      if ((val & 0xFFu) != 0) {
+        emit_step(e, 0xA5, ARG_T_LO(dst));
+        emit_step(e, 0x09, ARG_IMM_LO(val));
+        emit_step(e, 0x85, ARG_T_LO(dst));
+      }
+      if (((val >> 8) & 0xFFu) != 0) {
+        emit_step(e, 0xA5, ARG_T_HI(dst));
+        emit_step(e, 0x09, ARG_IMM_HI(val));
+        emit_step(e, 0x85, ARG_T_HI(dst));
+      }
+      return;
+    case OP_XOR:
+      if ((val & 0xFFu) != 0) {
+        emit_step(e, 0xA5, ARG_T_LO(dst));
+        emit_step(e, 0x49, ARG_IMM_LO(val));
+        emit_step(e, 0x85, ARG_T_LO(dst));
+      }
+      if (((val >> 8) & 0xFFu) != 0) {
+        emit_step(e, 0xA5, ARG_T_HI(dst));
+        emit_step(e, 0x49, ARG_IMM_HI(val));
+        emit_step(e, 0x85, ARG_T_HI(dst));
+      }
+      return;
+    case OP_ADD:
+      emit_step(e, 0x18, 0); /* CLC */
+      emit_step(e, 0xA5, ARG_T_LO(dst));
+      emit_step(e, 0x69, ARG_IMM_LO(val));
+      emit_step(e, 0x85, ARG_T_LO(dst));
+      if ((val >> 8) == 0) {
+        emit_step(e, 0x90, 0x02); /* BCC +2 */
+        emit_step(e, 0xE6, ARG_T_HI(dst));
+      } else {
+        emit_step(e, 0xA5, ARG_T_HI(dst));
+        emit_step(e, 0x69, ARG_IMM_HI(val));
+        emit_step(e, 0x85, ARG_T_HI(dst));
+      }
+      return;
+    case OP_SUB:
+      emit_step(e, 0x38, 0); /* SEC */
+      emit_step(e, 0xA5, ARG_T_LO(dst));
+      emit_step(e, 0xE9, ARG_IMM_LO(val));
+      emit_step(e, 0x85, ARG_T_LO(dst));
+      if ((val >> 8) == 0) {
+        emit_step(e, 0xB0, 0x02); /* BCS +2 */
+        emit_step(e, 0xC6, ARG_T_HI(dst));
+      } else {
+        emit_step(e, 0xA5, ARG_T_HI(dst));
+        emit_step(e, 0xE9, ARG_IMM_HI(val));
+        emit_step(e, 0x85, ARG_T_HI(dst));
+      }
+      return;
+    case OP_SHR: {
+      uint8_t n = (uint8_t)(val & 0x0Fu);
+      if (n == 0)
+        return;
+      if (n >= 8) {
+        emit_step(e, 0xA5, ARG_T_HI(dst));
+        for (uint8_t k = 8; k < n; k++)
+          emit_step(e, 0x4A, 0); /* LSR A */
+        emit_step(e, 0x85, ARG_T_LO(dst));
+        emit_zero_mem(e, ARG_T_HI(dst));
+      } else if (n <= 3) {
+        for (uint8_t k = 0; k < n; k++) {
+          emit_step(e, 0x46, ARG_T_HI(dst));
+          emit_step(e, 0x66, ARG_T_LO(dst));
+        }
+      } else {
+        emit_step(e, 0xA2, n); /* LDX #n */
+        emit_step(e, 0x46, ARG_T_HI(dst));
+        emit_step(e, 0x66, ARG_T_LO(dst));
+        emit_step(e, 0xCA, 0);    /* DEX */
+        emit_step(e, 0xD0, 0xF9); /* BNE -7 */
+      }
+      return;
+    }
+    case OP_SHL: {
+      uint8_t n = (uint8_t)(val & 0x0Fu);
+      if (n == 0)
+        return;
+      if (n >= 8) {
+        emit_step(e, 0xA5, ARG_T_LO(dst));
+        for (uint8_t k = 8; k < n; k++)
+          emit_step(e, 0x0A, 0); /* ASL A */
+        emit_step(e, 0x85, ARG_T_HI(dst));
+        emit_zero_mem(e, ARG_T_LO(dst));
+      } else if (n <= 3) {
+        for (uint8_t k = 0; k < n; k++) {
+          emit_step(e, 0x06, ARG_T_LO(dst));
+          emit_step(e, 0x26, ARG_T_HI(dst));
+        }
+      } else {
+        emit_step(e, 0xA2, n); /* LDX #n */
+        emit_step(e, 0x06, ARG_T_LO(dst));
+        emit_step(e, 0x26, ARG_T_HI(dst));
+        emit_step(e, 0xCA, 0);    /* DEX */
+        emit_step(e, 0xD0, 0xF9); /* BNE -7 */
+      }
+      return;
+    }
+    case OP_CMP_EQ:
+      emit_step(e, 0xA5, ARG_T_LO(dst));
+      emit_step(e, 0xC9, ARG_IMM_LO(val));
+      emit_step(e, 0xD0, 0x0A);
+      emit_step(e, 0xA5, ARG_T_HI(dst));
+      emit_step(e, 0xC9, ARG_IMM_HI(val));
+      emit_step(e, 0xD0, 0x04);
+      emit_step(e, 0xA9, 0x01);
+      emit_step(e, branch_false, 0x02);
+      emit_step(e, 0xA9, 0x00);
+      emit_step(e, 0x85, ARG_T_LO(dst));
+      emit_zero_mem(e, ARG_T_HI(dst));
+      return;
+    case OP_CMP_NE:
+      emit_step(e, 0xA5, ARG_T_LO(dst));
+      emit_step(e, 0xC9, ARG_IMM_LO(val));
+      emit_step(e, 0xD0, 0x0A);
+      emit_step(e, 0xA5, ARG_T_HI(dst));
+      emit_step(e, 0xC9, ARG_IMM_HI(val));
+      emit_step(e, 0xD0, 0x04);
+      emit_step(e, 0xA9, 0x00);
+      emit_step(e, branch_true, 0x02);
+      emit_step(e, 0xA9, 0x01);
+      emit_step(e, 0x85, ARG_T_LO(dst));
+      emit_zero_mem(e, ARG_T_HI(dst));
+      return;
+    case OP_CMP_LT:
+    case OP_CMP_GE:
+      emit_step(e, 0x38, 0);
+      emit_step(e, 0xA5, ARG_T_LO(dst));
+      emit_step(e, 0xE9, ARG_IMM_LO(val));
+      emit_step(e, 0xA5, ARG_T_HI(dst));
+      emit_step(e, 0xE9, ARG_IMM_HI(val));
+      emit_step(e, (in->opcode == OP_CMP_LT) ? 0x90 : 0xB0, 0x04);
+      emit_step(e, 0xA9, 0x00);
+      emit_step(e, branch_true, 0x02);
+      emit_step(e, 0xA9, 0x01);
+      emit_step(e, 0x85, ARG_T_LO(dst));
+      emit_zero_mem(e, ARG_T_HI(dst));
+      return;
+    case OP_CMP_GT:
+    case OP_CMP_LE:
+      emit_step(e, 0x38, 0);
+      emit_step(e, 0xA9, ARG_IMM_LO(val));
+      emit_step(e, 0xE5, ARG_T_LO(dst));
+      emit_step(e, 0xA9, ARG_IMM_HI(val));
+      emit_step(e, 0xE5, ARG_T_HI(dst));
+      emit_step(e, (in->opcode == OP_CMP_GT) ? 0x90 : 0xB0, 0x04);
+      emit_step(e, 0xA9, 0x00);
+      emit_step(e, branch_true, 0x02);
+      emit_step(e, 0xA9, 0x01);
+      emit_step(e, 0x85, ARG_T_LO(dst));
+      emit_zero_mem(e, ARG_T_HI(dst));
+      return;
+    default:
+      break;
+    }
   }
 
   if (in->opcode < OP_COUNT && g_ir_handlers[in->opcode]) {
@@ -2215,6 +2649,7 @@ static int emit_6502_binary(const CxCProgram *prog, const char *output_path,
                             bool is_cxb) {
   if (!prog || !output_path)
     return 0;
+  invalidate_branch_target_cache();
 
   (void)target_inc;
   uint8_t zp_ptr = prog ? prog->zp_ptr : 0x00;

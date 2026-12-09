@@ -163,6 +163,19 @@ int cxc_opt_pass_algebraic_simplification(CxCProgram *prog, CxCOptimizerStats *s
                     stats->cycles_saved += 50;
                 }
             }
+            /* Identity: x & 65535 -> x, x | 0 -> x, x ^ 0 -> x, x << 0 -> x, x >> 0 -> x */
+            else if ((in1->opcode == OP_AND && imm == 65535) ||
+                     ((in1->opcode == OP_OR || in1->opcode == OP_XOR ||
+                       in1->opcode == OP_SHL || in1->opcode == OP_SHR) && imm == 0)) {
+                in0->opcode = OP_NOP;
+                in1->opcode = OP_NOP;
+                simplified++;
+                if (stats) {
+                    stats->instructions_removed += 2;
+                    stats->bytes_saved += 20;
+                    stats->cycles_saved += 20;
+                }
+            }
         }
     }
 
@@ -207,6 +220,24 @@ int cxc_opt_pass_redundant_load_store(CxCProgram *prog, CxCOptimizerStats *stats
                     stats->instructions_removed++;
                     stats->bytes_saved += 8;
                     stats->cycles_saved += 8;
+                }
+            }
+        }
+
+        /* Pattern: (expr & 255) stored immediately into 8-bit field (r_src == 1) */
+        if (i + 2 < prog->code_len && !is_ir_target(prog, i + 2)) {
+            CxCInstr *in2 = &prog->code[i + 2];
+            if (in0->opcode == OP_LOAD_IMM && in0->r_src == 0 && in0->imm_or_offset == 255 &&
+                in1->opcode == OP_AND && in1->r_src == in0->r_dst && in1->r_dst != in0->r_dst &&
+                in2->opcode == OP_STORE_FIELD && in2->r_dst == in1->r_dst && in2->r_src == 1 &&
+                (i + 3 >= prog->code_len || prog->code[i + 3].opcode != OP_RET)) {
+                in0->opcode = OP_NOP;
+                in1->opcode = OP_NOP;
+                eliminated += 2;
+                if (stats) {
+                    stats->instructions_removed += 2;
+                    stats->bytes_saved += 20;
+                    stats->cycles_saved += 20;
                 }
             }
         }

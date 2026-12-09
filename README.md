@@ -1,6 +1,6 @@
 # CxC (Sexy) — High-Level Assembler (HLA), 6502/65C02 Compiler & Virtual Architecture
 
-**Specification:** CxC Language Reference v2.11.8  
+**Specification:** CxC Language Reference v2.11.9  
 **Target Architecture:** MOS 6502 (NMOS) / MOS 65C02 (CMOS) / CxC Virtual Machine (`cxcm`)  
 **Distribution:** Standalone C99 Edition (Zero External Dependencies)  
 
@@ -34,7 +34,7 @@ All major tools in the CxC ecosystem are self-hosted and written in CxC:
 - **`cxcbasic.cxc`**: Interactive BASIC interpreter & large-program showcase (`~58 KB` 65C02 binary).
 - **`cxcmachine.cxc`**: 14K Virtual Machine Hypervisor featuring dual 64K segments, 1KB low-memory system page (ZP, stack, dual 256-byte input/output ring buffers), 50KB unbroken user RAM, 1KB MMIO device window, and 12KB ROM space. Bridges guest I/O directly to native host VM routines.
 - **`cxcrom.cxb`**: 12KB System ROM featuring **CxCMon** (Wozmon-inspired minimalist monitor at `$FF00`), hardware vectors, and hypervisor MMIO drivers.
-- **`cxc-c.cxc`**: Native Small-C compiler written in CxC, compiling Small-C code into 65C02 machine code.
+- **`cxc-c.cxc`**: Native Small-C compiler written in CxC, emitting ZP-free 65C02 machine code (under 16 KB ROM ceiling; see [`docs/CXC_C_MANUAL.md`](docs/CXC_C_MANUAL.md)).
 - **`cxc-oc.cxc`**: Multi-pass optimizing Small-C compiler featuring in-memory Linear IR, compile-time constant folding, 65C02 `STZ` zero-stores, and direct in-place `INC`/`DEC` instructions.
 - **`cxc.cxc` & `cxco.cxc`**: Self-hosted CxC in-memory compilers with single-cycle keyword dispatch and resident peephole optimization.
 - **`cxci.cxc`**: Lightweight in-memory diagnostic script interpreter.

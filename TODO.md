@@ -1,8 +1,18 @@
 # CxC (Sexy) Constrained Systems Language — Roadmap & Architecture Specification
 
-**Document Identifier:** CXC-STANDALONE-ROADMAP-v2.11.8  
+**Document Identifier:** CXC-STANDALONE-ROADMAP-v2.11.9  
 **Target Platform:** MOS 6502 (NMOS) / W65C02S (CMOS) / CxC Virtual Machine (`cxcm`)  
 **Core Directive:** Self-contained, zero-dependency High-Level Assembler (HLA), optimizing compiler, and W65C02S headless virtual machine emulator.
+
+---
+
+## 🚀 Completed Flagship Milestones: v2.11.9 Host Optimizer Fusions, Multi-Bit Shifts & ZP-Free `cxc-c`
+
+- [x] **1. Host IR Optimizer & 6502 Backend Fusions (`src/cxc_optimizer.c`, `src/cxc_target_6502.c`)**
+  - [x] Eliminated identity ops (`& 65535`, `| 0`, `^ 0`, `<< 0`, `>> 0`) and dead `(& 255)` before 8-bit `OP_STORE_FIELD`.
+  - [x] Added `var = src +/- imm`, `u8_var <op> imm8`, direct `dst = src` var copy, immediate ALU/shift/compare fusions, multi-bit `SHL`/`SHR` emission, and $O(1)$ branch-target caching.
+- [x] **2. ZP-Free `cxc-c` Replacement (`apps/cxc-c.cxc`, `docs/CXC_C_MANUAL.md`)**
+  - [x] Replaced `apps/cxc-c.cxc` and rebuilt `apps/cxc-c.cxb` with 2-pass ZP-free `CxC_C` (`//` comments, `if`/`else`, `while`, `struct`, functions & `_main -> main()`, configurable `cout_addr`, no demo, under 16 KB ROM budget).
 
 ---
 

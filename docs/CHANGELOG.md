@@ -2,6 +2,22 @@
 
 All notable changes to the CxC High-Level Assembler (HLA), optimizing compiler, and 6502/65C02 execution engine are documented here.
 
+## [2.11.9] - 2026-12-08
+### Added & Optimized
+- **Host IR Optimizer (`src/cxc_optimizer.c`)**:
+  - Added identity no-op elimination (`& 65535`, `| 0`, `^ 0`, `<< 0`, `>> 0`) in `cxc_opt_pass_algebraic_simplification`.
+  - Added redundant `(& 255)` elimination immediately feeding an 8-bit `OP_STORE_FIELD` (`r_src == 1`) in `cxc_opt_pass_redundant_load_store`.
+- **6502 Backend Multi-Instruction Fusions (`src/cxc_target_6502.c`)**:
+  - Added 4-instruction `var = src +/- imm` fusion (`is_var_addsub_imm_store_seq`), 3-instruction `u8_var <op> imm8` fusion (`is_u8_cmp_imm_seq`), 2-instruction direct `dst = src` var copy (`OP_LOAD_FIELD -> OP_STORE_FIELD`), and 2-instruction immediate ALU/shift/compare fusion (`is_imm_op_seq`).
+  - Added $O(1)$ branch-target cache (`is_branch_target_6502` / `invalidate_branch_target_cache`) for linear-time fusion checks.
+
+### Changed
+- **ZP-Free `cxc-c` Replacement (`apps/cxc-c.cxc`, `apps/cxc-c.cxb`, `docs/CXC_C_MANUAL.md`)**:
+  - Replaced `apps/cxc-c.cxc` with 2-pass ZP-free dynamic inline-data (`JMP _main / <data> / _main / code`) Small-C compiler (`module CxC_C`, `//` comments, `if`/`else`, `while`, `struct`, `0..2`-arg functions & `main()`, `++`/`--`, `==`/`!=`/`<`/`<=`/`>`/`>=`, configurable `cout_addr`, built-in `print`/`println`, no built-in demo). Fits under the 16 KB ROM ceiling.
+
+### Fixed
+- **Multi-Bit 6502 Immediate Shifts (`src/cxc_target_6502.c`)**: Fixed `OP_SHR`/`OP_SHL` in `is_imm_op_seq` (`>> 8` -> `LDA t_hi; STA t_lo; STZ t_hi`, `1..3` unrolled, `4..7` `LDX #n` loop) instead of single-bit shifts.
+
 ## [2.11.8] - 2026-12-07
 ### Added
 - **Symbolic Jump Tables & Indirect Dispatch (`OP_CALL_IND`, `CXC_TBL_FUNC_TAG`, `rts_tramp`)**:

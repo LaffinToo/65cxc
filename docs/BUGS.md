@@ -9,6 +9,11 @@
 - VM Runtime & Instruction Decoder (`src/cxc_vm.c`)
 - CXB Container Emission & Loading
 
+## Resolved Issues in v2.11.9
+- **Multi-Bit Immediate `OP_SHR` / `OP_SHL` (`src/cxc_target_6502.c`)**: Fixed 6502 codegen so `>> n` / `<< n` shifts by all `n` bits (`>> 8` -> `LDA t_hi; STA t_lo; STZ t_hi`, `1..3` unrolled, `4..7` `LDX #n` loop) instead of only 1 bit.
+- **Redundant `& 255` & Immediate Materialization Bloat (`src/cxc_optimizer.c`, `src/cxc_target_6502.c`)**: Eliminated dead masks and `t1`/`t1h` loads across immediate ALU/compare/copy patterns, reducing `cxc-c` well under the 12 KB ROM ceiling (`14,716 B -> <12 KB`).
+- **$O(N^2)$ Branch-Target Scans (`src/cxc_target_6502.c`)**: Added $O(1)$ `s_bt_map` branch-target cache with per-emission invalidation.
+
 ## Resolved Issues in v2.11.8
 - **Parameterized `step` Implicit Global Truncation (`src/cxc_parser.c`)**: Preserved implicit globals created inside parameterized `step` bodies across parameter scope cleanup.
 - **6502 Zero-Page `0x10000` Promotion & Branch Offsets (`src/cxc_target_6502.c`)**: Stopped promoting `0x10000` (`zp_t0`/`zp_t1`) operands to 3-byte ABS addressing and fixed `ir_cmp_eq`/`ir_cmp_ne` relative branch offsets (`0x0C -> 0x0A`).
