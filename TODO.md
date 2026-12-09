@@ -12,7 +12,7 @@
   - [x] Eliminated identity ops (`& 65535`, `| 0`, `^ 0`, `<< 0`, `>> 0`) and dead `(& 255)` before 8-bit `OP_STORE_FIELD`.
   - [x] Added `var = src +/- imm`, `u8_var <op> imm8`, direct `dst = src` var copy, immediate ALU/shift/compare fusions, multi-bit `SHL`/`SHR` emission, and $O(1)$ branch-target caching.
 - [x] **2. ZP-Free `cxc-c` Replacement (`apps/cxc-c.cxc`, `docs/CXC_C_MANUAL.md`)**
-  - [x] Replaced `apps/cxc-c.cxc` and rebuilt `apps/cxc-c.cxb` with 2-pass ZP-free `CxC_C` (`//` comments, `if`/`else`, `while`, `struct`, functions & `_main -> main()`, configurable `cout_addr`, no demo, under 16 KB ROM budget).
+  - [x] Replaced `apps/cxc-c.cxc` and rebuilt `apps/cxc-c.cxb` with table-driven 2-pass `HIMEM`/`LOMEM` `CxC_C` (downward `(zp_sp),Y` stack frames, arbitrary params, recursion, `char`/`int` widths, `//` comments, `if`/`else`, `while`, `struct`, `_main -> main()`, no demo, under 16 KB ROM budget).
 
 ---
 

@@ -13,7 +13,7 @@ All notable changes to the CxC High-Level Assembler (HLA), optimizing compiler, 
 
 ### Changed
 - **ZP-Free `cxc-c` Replacement (`apps/cxc-c.cxc`, `apps/cxc-c.cxb`, `docs/CXC_C_MANUAL.md`)**:
-  - Replaced `apps/cxc-c.cxc` with 2-pass ZP-free dynamic inline-data (`JMP _main / <data> / _main / code`) Small-C compiler (`module CxC_C`, `//` comments, `if`/`else`, `while`, `struct`, `0..2`-arg functions & `main()`, `++`/`--`, `==`/`!=`/`<`/`<=`/`>`/`>=`, configurable `cout_addr`, built-in `print`/`println`, no built-in demo). Fits under the 16 KB ROM ceiling.
+  - Replaced `apps/cxc-c.cxc` with table-driven 2-pass `HIMEM`/`LOMEM` downward-stack Small-C compiler (`module CxC_C`, configurable `zp_lomem`/`zp_sp`/`zp_himem`/`default_himem`/`cout_addr`, `_main` startup init, scoped Pass-1 `arg_size` & `local_size` enabling arbitrary params & full recursion via `(zp_sp),Y`, `char` 8-bit / `int` 16-bit type promotion, `//` comments, `if`/`else`, `while`, `struct`, `++`/`--`, `==`/`!=`/`<`/`<=`/`>`/`>=`, no built-in demo). Fits under the 16 KB ROM ceiling.
 
 ### Fixed
 - **Multi-Bit 6502 Immediate Shifts (`src/cxc_target_6502.c`)**: Fixed `OP_SHR`/`OP_SHL` in `is_imm_op_seq` (`>> 8` -> `LDA t_hi; STA t_lo; STZ t_hi`, `1..3` unrolled, `4..7` `LDX #n` loop) instead of single-bit shifts.
