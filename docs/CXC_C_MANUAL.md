@@ -19,17 +19,17 @@ It is sized to fit under a **16 KB ROM ceiling** (`cxc apps/cxc-c.cxc --rom -o c
 
 ### 2-Pass `HIMEM` / `LOMEM` Stack & Inline `<data>` Layout
 1. **Pass 1 (`scan_symbols`):** Scans the C source with scope tracking (`cur_scope`):
-   * Global `int` (2B), `char` (1B), and `struct` declarations allocate in inline `<data>` (`data_base = out_addr + 3`).
-   * Each function (`int` or `char`) records its `fn_arg_size` (sum of parameter sizes, supporting arbitrary parameter counts) and `fn_local_size` (sum of local variable/struct sizes).
-   * After scanning a function body, all parameter offsets are shifted above locals (`arg_off += fn_local_size`).
+    * Global `int` (2B), `char` (1B), and `struct` declarations allocate in inline `<data>` (`data_base = out_addr + 3`).
+    * Each function (`int` or `char`) records its `fn_arg_size` (sum of parameter sizes, supporting arbitrary parameter counts) and `fn_local_size` (sum of local variable/struct sizes).
+    * After scanning a function body, all parameter offsets are shifted above locals (`arg_off += fn_local_size`).
 2. **Pass 2 (`compile_program`):**
-   * **`[out_addr + 0..2]`:** `JMP _main` (`$4C lo hi`).
-   * **`[data_base ..]`:** Zero-initialized `<data>` (`[data_base..+1]` = 16-bit return cell, `[data_base+2]` = 1B `sp_tmp`, `[data_base+3..]` = globals & optional 4B `print_tmp`).
-   * **`sp_sub` / `sp_add`:** Emitted once when any function uses stack frames (`26` bytes total).
-   * **`_main`:** Sets `LOMEM = (prog_end + $FF) & $FF00` (patched at end of Pass 2), initializes `HIMEM` to `default_himem` if zero, copies `HIMEM -> SP`, then calls `JSR main; RTS;` (if `int main()` is declared).
-   * **Downward Stack Frames (`(zp_sp),Y` + `sp_bias`):**
-     * **Caller:** `SP -= arg_size`, evaluates each argument into `(SP)+0..` while `sp_bias` shifts caller local/arg reads transparently (enabling nested calls and recursion like `fact(n - 1)`), emits `JSR fn`, then restores `SP += arg_size`.
-     * **Callee:** Prologue `SP -= local_size`; `return` / epilogue `SP += local_size; RTS`. Locals live at `(SP)+0..local_size-1`, args at `(SP)+local_size..`.
+    * **`[out_addr + 0..2]`:** `JMP _main` (`$4C lo hi`).
+    * **`[data_base ..]`:** Zero-initialized `<data>` (`[data_base..+1]` = 16-bit return cell, `[data_base+2]` = 1B `sp_tmp`, `[data_base+3..]` = globals & optional 4B `print_tmp`).
+    * **`sp_sub` / `sp_add`:** Emitted once when any function uses stack frames (`26` bytes total across both helpers).
+    * **`_main`:** Sets `LOMEM = (prog_end + $FF) & $FF00` (patched at end of Pass 2), initializes `HIMEM` to `default_himem` if zero, copies `HIMEM -> SP`, then calls `JSR main; RTS;` (if `int main()` is declared).
+    * **Downward Stack Frames (`(zp_sp),Y` + `sp_bias`):**
+        * **Caller:** `SP -= arg_size`, evaluates each argument into `(SP)+0..` while `sp_bias` shifts caller local/arg reads transparently (enabling nested calls and recursion like `fact(n - 1)`), emits `JSR fn`, then restores `SP += arg_size`.
+        * **Callee:** Prologue `SP -= local_size`; `return` / epilogue `SP += local_size; RTS`. Locals live at `(SP)+0..local_size-1`, args at `(SP)+local_size..`.
 
 ### Buffers, Tables & Limits
 * **Internal source buffer (`source[256]`):** Up to 255 characters plus NUL when `src_addr == 0`.
@@ -50,11 +50,11 @@ It is sized to fit under a **16 KB ROM ceiling** (`cxc apps/cxc-c.cxc --rom -o c
 | **Preprocessor** | `#include`, `#define`, macros | **Not supported** (`#` is skipped). Copy/paste `lib/` source routines as needed. |
 | **Comments** | `// line` and `/* block */` | **`//` single-line comments supported.** Block `/* ... */` comments are not supported. |
 | **Types & Width Rules** | `char` (8-bit), `int` (16-bit), promotion | **`char` = 1 byte, `int` = 2 bytes:** `char = char + char` stays 8-bit; `int = char + char`, `int = int + char`, and `int = int + int` emit 16-bit arithmetic; `char = int + char` truncates to 8-bit. |
-
-> **Narrowing Note:** Assigning an `int` expression to a `char` variable (`char = int + char`) intentionally truncates to 8-bit low-byte arithmetic for smaller, faster 6502 code rather than emitting a type error.
 | **Arithmetic (`+`, `-`, `*`, `/`)** | Full precedence, `*`, `/`, unary `-` | **Single binary `+` or `-` per expression, plus `++` / `--`.** `*` and `/` are omitted because the 6502/65C02 lacks hardware multiply/divide instructions and `cxc-c` has no inline `asm` support; implement `mul`/`div` as functions. |
 | **Control flow** | `if`/`else`, `for`, `while`, `switch`, `break` | **Nested `if` / `else`, `while`, and `return`.** Conditions support `==`, `!=`, `<`, `<=`, `>`, `>=` (8-bit or 16-bit depending on operand widths). |
 | **Literals** | Decimal, `0x` hex, `'c'`, `"str"` | **Decimal and `$`-prefixed hex** (`42`, `$0C00`). |
+
+> **Narrowing Note:** Assigning an `int` expression to a `char` variable (`char = int + char`) intentionally truncates to 8-bit low-byte arithmetic for smaller, faster 6502 code rather than emitting a type error.
 
 ---
 
@@ -95,11 +95,3 @@ int main() {
     int s16 = c1 + c2;   // 16-bit: 300
     return sum3(fact(5), s16, s8);
 }
-```
-
----
-
-## 4. Invocation & Diagnostic Error Codes
-* **`export step run`:** Calls `compile_program()` on `CompilerState` and returns `status` (`0` on success).
-* **Compiling:** `cxc apps/cxc-c.cxc -o cxc-c.cxb` / `cxc apps/cxc-c.cxc --rom -o cxc-c.bin`.
-* **Errors:** `?CODE` (`code_len >= 1024`), `?SYM` (`sym_count >= 32`), `?NO MEMORY` (`next_addr > data_base + 256`), `?PRINT` (`print_np >= 8`), `?EXPR` (missing `(`/` )`).

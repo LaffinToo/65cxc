@@ -127,9 +127,8 @@ int cxc_opt_pass_algebraic_simplification(CxCProgram *prog, CxCOptimizerStats *s
             }
             /* Strength Reduction: x * 2 -> x << 1 */
             else if (in1->opcode == OP_MUL && imm == 2) {
-                in0->opcode = OP_NOP;
+                in0->imm_or_offset = 1;
                 in1->opcode = OP_SHL;
-                in1->r_src  = 0;
                 simplified++;
                 if (stats) {
                     stats->idioms_matched++;
@@ -137,13 +136,10 @@ int cxc_opt_pass_algebraic_simplification(CxCProgram *prog, CxCOptimizerStats *s
                     stats->cycles_saved += 50;
                 }
             }
-            /* Strength Reduction: x * 4 -> (x << 1) << 1 */
+            /* Strength Reduction: x * 4 -> x << 2 */
             else if (in1->opcode == OP_MUL && imm == 4) {
-                in0->opcode = OP_SHL;
-                in0->r_dst  = in1->r_dst;
-                in0->r_src  = 0;
+                in0->imm_or_offset = 2;
                 in1->opcode = OP_SHL;
-                in1->r_src  = 0;
                 simplified++;
                 if (stats) {
                     stats->idioms_matched++;
@@ -153,9 +149,8 @@ int cxc_opt_pass_algebraic_simplification(CxCProgram *prog, CxCOptimizerStats *s
             }
             /* Strength Reduction: x / 2 -> x >> 1 */
             else if (in1->opcode == OP_DIV && imm == 2) {
-                in0->opcode = OP_NOP;
+                in0->imm_or_offset = 1;
                 in1->opcode = OP_SHR;
-                in1->r_src  = 0;
                 simplified++;
                 if (stats) {
                     stats->idioms_matched++;

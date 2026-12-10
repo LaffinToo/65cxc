@@ -1,0 +1,1402 @@
+// =============================================================================
+// cxc-c.cxc -- Native Small-C Compiler in Pure CxC (HIMEM/LOMEM Stack ABI)
+//   - Configurable ZP bases: zp_lomem ($69), zp_sp ($6F), zp_himem ($73),
+//     default_himem ($9600), cout_addr ($FDED).
+//   - 2-pass layout: JMP _main / <data> / sp_sub & sp_add / _main / code.
+//   - _main initializes LOMEM (next page after prog_end) & SP from HIMEM.
+//   - Scoped Pass 1 records arg_size & local_size per function; downward SP
+//     frames via (zp_sp),Y + sp_bias support arbitrary params & recursion.
+//   - Type-driven arithmetic: char (8-bit) and int (16-bit) promotion.
+// =============================================================================
+module CxC_C;
+
+packet CompilerState {
+    // Evaluation Scratchpad
+    w:scratch0,
+    w:scratch1,
+    w:scratch2,
+    w:scratch3,
+    b:sym_i,
+
+    // Configurable Zero-Page & System Bases (0 = Apple II defaults)
+    b:zp_lomem,
+    b:zp_sp,
+    b:zp_himem,
+    w:default_himem,
+    w:cout_addr,
+
+    // Scanner / Lexer state
+    w:src_len,
+    w:src_pos,
+    b:cur_char,
+    w:tk,
+    w:tok_val,
+    w:tok_hash,
+
+    // Code Generator & Frame State
+    w:code_len,
+    b:sym_count,
+    w:next_addr,
+    w:cur_addr,
+    w:data_base,
+    w:sp_sub_addr,
+    w:sp_add_addr,
+    b:sp_used,
+    w:sp_bias,
+    w:lomem_patch,
+    w:jmp_main_patch,
+    b:cur_scope,
+    b:cur_fn_local,
+    b:decl_type,
+    b:adding_arg,
+    b:brace_depth,
+    w:patch_pos,
+    w:loop_start,
+    w:status,
+
+    // Metadata & Control Stack
+    b:cur_sym_idx,
+    w:cur_offset,
+    b:struct_count,
+    b:mbr_count,
+    w:src_addr,
+    w:out_addr,
+    b:has_main,
+    w:main_patch,
+    b:ctrl_sp,
+    w:ctrl_stk[32],
+
+    // Operand / Destination / Call Descriptors
+    b:lhs_kind,
+    w:lhs_val,
+    b:lhs_size,
+    b:rhs_kind,
+    w:rhs_val,
+    b:rhs_size,
+    b:dst_kind,
+    w:dst_addr,
+    b:dst_size,
+    b:op_kind,
+    w:op_val,
+    b:op_size,
+    b:alu_idx,
+    b:cond_op,
+    w:cond_patch,
+    w:else_patch,
+    b:call_fn,
+    b:call_arg_off,
+    b:call_arg_idx,
+    b:is16,
+
+    // Print & Emit Helpers
+    w:print_patches[8],
+    b:print_np,
+    b:print_used,
+    b:print_kind,
+    w:print_tmp,
+    b:emit_opcode,
+    b:emit_b_val,
+    b:emit_arg1,
+    b:op_id,
+    b:op_hi,
+    w:emit_ad,
+    w:emit_tmp,
+    b:tpl_id,
+    w:tpl_off,
+    b:tpl_len,
+    w:tpl_bits,
+    w:tpl_cptr,
+    b:tpl_slot,
+    b:tpl_tok,
+    w:tpl_base,
+    w:tpl_jt,
+    w:sym_h_arg,
+    w:mbr_h_arg,
+
+    // ROM Lookup Tables
+    table b op_chars[9]   = [ 43, 45, 59, 40, 41, 123, 125, 44, 46 ],
+    table b op_tokens[9]  = [ 20, 21, 44, 40, 41, 42, 43, 45, 46 ],
+    table w kw_hashes[10] = [ 52555, 3567, 15593, 14425, 49319, 24416, 2285, 1671, 56549, 4318 ],
+    table b rel_chars[3]  = [ 61, 60, 62 ],
+    table b rel_tokens[3] = [ 24, 27, 29 ],
+    table b alu_carry[2]  = [ 24, 56 ],
+    table b op_imm[6]     = [ 169, 0, 105, 233, 201, 73 ],
+    table b op_abs[6]     = [ 173, 141, 109, 237, 205, 77 ],
+    table b op_ind[6]     = [ 177, 145, 113, 241, 209, 81 ],
+    table b cond_br[6]    = [ 208, 240, 176, 144, 176, 144 ],
+    table b dec_lo[4]     = [ 16, 232, 100, 10 ],
+    table b dec_hi[4]     = [ 39, 3, 0, 0 ],
+    table b tpl_idx[27] = [ 0, 9, 19, 25, 35, 41, 48, 57, 68, 79, 88, 97, 108, 116, 125, 133, 140, 151, 161, 170, 177, 188, 196, 207, 218, 227, 236 ],
+    table b tpl_code[243] = [ 6, 56, 8, 141, 4, 4, 56, 165, 12, 7, 56, 2, 237, 4, 4, 133, 12, 176, 2, 3, 8, 0, 198, 13, 96, 7, 32, 2, 24, 101, 12, 133, 12, 144, 2, 3, 8, 0, 230, 13, 96, 4, 128, 0, 169, 0, 133, 14, 6, 136, 0, 165, 16, 5, 17, 208, 8, 8, 136, 140, 169, 18, 133, 16, 169, 18, 133, 17, 8, 136, 136, 165, 16, 133, 12, 165, 17, 133, 13, 6, 56, 14, 173, 2, 2, 141, 5, 5, 6, 56, 14, 173, 3, 3, 141, 6, 6, 8, 128, 227, 169, 0, 141, 8, 8, 173, 5, 5, 5, 56, 1, 13, 6, 6, 208, 0, 6, 128, 3, 169, 48, 32, 9, 9, 96, 5, 128, 3, 169, 0, 141, 7, 7, 4, 224, 0, 56, 173, 5, 5, 8, 136, 227, 233, 19, 141, 5, 5, 173, 6, 6, 7, 136, 19, 233, 20, 141, 6, 6, 144, 0, 6, 56, 14, 238, 7, 7, 76, 21, 21, 4, 224, 0, 24, 173, 5, 5, 8, 136, 227, 105, 19, 141, 5, 5, 173, 6, 6, 5, 136, 3, 105, 20, 141, 6, 6, 8, 56, 78, 173, 7, 7, 13, 8, 8, 240, 0, 8, 128, 227, 169, 1, 141, 8, 8, 173, 7, 7, 6, 0, 14, 24, 105, 48, 32, 9, 9, 6, 56, 0, 173, 5, 5, 24, 105, 48, 4, 56, 0, 32, 9, 9, 96 ],
+
+    // Scoped Symbols, Functions & Structs
+    w:sym_hashes[32],
+    w:sym_addrs[32],
+    b:sym_types[32],
+    b:sym_scope[32],
+    b:sym_is_arg[32],
+    b:fn_count,
+    w:fn_hashes[8],
+    w:fn_addrs[8],
+    b:fn_arg_size[8],
+    b:fn_local_size[8],
+    b:fn_arg_start[8],
+    b:fn_argc[8],
+    b:arg_total,
+    b:arg_sizes[24],
+    b:fwd_count,
+    w:fwd_patches[16],
+    b:fwd_fn[16],
+    w:struct_tags[4],
+    w:struct_sizes[4],
+    w:struct_starts[4],
+    w:struct_counts[4],
+    w:mbr_hashes[16],
+    w:mbr_offsets[16],
+    b:mbr_sizes[16],
+
+    // Memory buffers
+    b:source[256],
+    b:code[1024]
+}
+
+// Forward declarations
+step next_char;
+step skip_whitespace;
+step next_token;
+step emit_byte;
+step emit_op0;
+step emit_op1;
+step emit_abs1;
+step emit_sp_adj;
+step emit_ptmp;
+step emit_tpl;
+step push_ctrl;
+step pop_ctrl;
+step patch_word;
+step patch_rel8;
+step skip_to_rparen;
+step skip_to_rbrace;
+step member_suffix;
+step find_symbol;
+step add_symbol;
+step find_func;
+step calc_member_offset;
+step emit_op;
+step emit_lhs;
+step emit_rhs;
+step emit_dst;
+step emit_binop;
+step parse_operand;
+step parse_expression;
+step emit_call;
+step parse_condition;
+step parse_block_or_stmt;
+step parse_statement;
+step scan_symbols;
+step emit_print_u16;
+step compile_program;
+
+// =============================================================================
+// Scanner / Lexer Implementation
+// =============================================================================
+step next_char {
+    if (src_addr != 0) {
+        cur_char = *b:(src_addr + src_pos);
+        if (cur_char != 0) {
+            src_pos++;
+        }
+    } else {
+        if (src_pos < src_len) {
+            cur_char = source[src_pos];
+            src_pos++;
+        } else {
+            cur_char = 0;
+        }
+    }
+}
+
+step skip_whitespace {
+    while (cur_char == 32 || cur_char == 9 || cur_char == 10 || cur_char == 13 || cur_char == 47) {
+        if (cur_char == 47) {
+            next_char();
+            if (cur_char == 47) {
+                while (cur_char != 10 && cur_char != 0) {
+                    next_char();
+                }
+                if (cur_char == 10) {
+                    next_char();
+                }
+            } else {
+                return;
+            }
+        } else {
+            next_char();
+        }
+    }
+}
+
+step next_token {
+    skip_whitespace();
+
+    if (cur_char == 0) {
+        tk = 0;
+        return;
+    }
+
+    // Hex literals: '$' + hex digits
+    if (cur_char == 36) {
+        next_char();
+        tk = 1;
+        tok_val = 0;
+        while ((cur_char >= 48 && cur_char <= 57) || (cur_char >= 65 && cur_char <= 70) || (cur_char >= 97 && cur_char <= 102)) {
+            if (cur_char >= 48 && cur_char <= 57) {
+                tok_val = (tok_val * 16) + (cur_char - 48);
+            } else {
+                if (cur_char >= 65 && cur_char <= 70) {
+                    tok_val = (tok_val * 16) + (cur_char - 55);
+                } else {
+                    tok_val = (tok_val * 16) + (cur_char - 87);
+                }
+            }
+            next_char();
+        }
+        return;
+    }
+
+    // Decimal literals: '0'..'9'
+    if (cur_char >= 48 && cur_char <= 57) {
+        tk = 1;
+        tok_val = 0;
+        while (cur_char >= 48 && cur_char <= 57) {
+            tok_val = (tok_val * 10) + (cur_char - 48);
+            next_char();
+        }
+        return;
+    }
+
+    // Identifiers & Keywords
+    if ((cur_char >= 97 && cur_char <= 122) || (cur_char >= 65 && cur_char <= 90) || cur_char == 95) {
+        tok_hash = 0;
+        while ((cur_char >= 97 && cur_char <= 122) || (cur_char >= 65 && cur_char <= 90) || (cur_char >= 48 && cur_char <= 57) || cur_char == 95) {
+            tok_hash = ((tok_hash * 33) + cur_char) & 65535;
+            next_char();
+        }
+        scratch0 = 0;
+        while (scratch0 < 10) {
+            if (tok_hash == kw_hashes[scratch0]) {
+                tk = scratch0 + 3;
+                return;
+            }
+            scratch0++;
+        }
+        tk = 2;
+        return;
+    }
+
+    // '++' (31), '--' (32), '+' (20), '-' (21)
+    if (cur_char == 43) {
+        next_char();
+        if (cur_char == 43) { next_char(); tk = 31; return; }
+        tk = 20;
+        return;
+    }
+    if (cur_char == 45) {
+        next_char();
+        if (cur_char == 45) { next_char(); tk = 32; return; }
+        tk = 21;
+        return;
+    }
+
+    // Single-character punctuation via table lookup
+    scratch0 = 0;
+    while (scratch0 < 9) {
+        if (cur_char == op_chars[scratch0]) {
+            tk = op_tokens[scratch0];
+            next_char();
+            return;
+        }
+        scratch0++;
+    }
+
+    // '!=' (26)
+    if (cur_char == 33) {
+        next_char();
+        if (cur_char == 61) { next_char(); tk = 26; return; }
+        tk = 0;
+        return;
+    }
+
+    // '=', '==', '<', '<=', '>', '>='
+    scratch0 = 0;
+    while (scratch0 < 3) {
+        if (cur_char == rel_chars[scratch0]) {
+            tk = rel_tokens[scratch0];
+            next_char();
+            if (cur_char == 61) {
+                next_char();
+                tk++;
+            }
+            return;
+        }
+        scratch0++;
+    }
+
+    next_char();
+    tk = 0;
+}
+
+// =============================================================================
+// Low-Level Byte & Patch Emitters
+// =============================================================================
+step emit_byte {
+    if (code_len >= 1024) { if (status == 0) { print("?CODE\n"); } status = 1; return; }
+    if (out_addr != 0) {
+        *b:(out_addr + code_len) = emit_b_val;
+    }
+    code[code_len] = emit_b_val;
+    code_len++;
+}
+
+step emit_op0 {
+    emit_b_val = emit_opcode;
+    emit_byte();
+}
+
+step emit_op1 {
+    emit_b_val = emit_opcode;
+    emit_byte();
+    emit_b_val = emit_arg1;
+    emit_byte();
+}
+
+step emit_abs1 {
+    emit_b_val = emit_opcode;
+    emit_byte();
+    emit_b_val = emit_ad & 255;
+    emit_byte();
+    emit_b_val = (emit_ad >> 8) & 255;
+    emit_byte();
+}
+
+step emit_sp_adj {
+    emit_opcode = 169; emit_op1();
+    emit_opcode = 32;  emit_abs1();
+}
+
+step emit_ptmp {
+    emit_ad = print_tmp + emit_arg1;
+    emit_abs1();
+}
+
+step emit_tpl {
+    tpl_off = tpl_idx[tpl_id];
+    tpl_len = tpl_code[tpl_off];
+    scratch0 = tpl_code[tpl_off + 2] * 256;
+    tpl_bits = tpl_code[tpl_off + 1] + scratch0;
+    tpl_cptr = tpl_off + 3;
+    tpl_slot = 0;
+    while (tpl_slot < tpl_len) {
+        scratch0 = tpl_bits & 3;
+        if (scratch0 == 0) {
+            emit_b_val = tpl_code[tpl_cptr];
+            emit_byte();
+            tpl_cptr = tpl_cptr + 1;
+        } else {
+            tpl_tok = tpl_code[tpl_cptr];
+            tpl_cptr = tpl_cptr + 1;
+            if (scratch0 == 1) {
+                emit_b_val = 0;
+                emit_byte();
+            } else {
+                if (tpl_tok == 0) { tpl_base = 0; }
+                if (tpl_tok >= 2 && tpl_tok <= 4) { tpl_base = data_base + (tpl_tok - 2); }
+                if (tpl_tok >= 5 && tpl_tok <= 8) { tpl_base = print_tmp + (tpl_tok - 5); }
+                if (tpl_tok == 9) { tpl_base = cout_addr; }
+                if (tpl_tok >= 12 && tpl_tok <= 13) { tpl_base = zp_sp + (tpl_tok - 12); }
+                if (tpl_tok >= 14 && tpl_tok <= 15) { tpl_base = zp_lomem + (tpl_tok - 14); }
+                if (tpl_tok >= 16 && tpl_tok <= 17) { tpl_base = zp_himem + (tpl_tok - 16); }
+                if (tpl_tok == 18) { tpl_base = default_himem; }
+                if (tpl_tok == 19) { tpl_base = scratch1; }
+                if (tpl_tok == 20) { tpl_base = scratch2; }
+                if (tpl_tok == 21) { tpl_base = tpl_jt; }
+                if (scratch0 == 2) {
+                    emit_b_val = tpl_base & 255;
+                    emit_byte();
+                } else {
+                    emit_b_val = (tpl_base >> 8) & 255;
+                    emit_byte();
+                }
+            }
+        }
+        tpl_bits = tpl_bits >> 2;
+        tpl_slot = tpl_slot + 1;
+    }
+}
+
+step push_ctrl {
+    ctrl_stk[ctrl_sp] = emit_ad;
+    ctrl_sp++;
+}
+
+step pop_ctrl {
+    ctrl_sp--;
+    emit_ad = ctrl_stk[ctrl_sp];
+}
+
+step skip_to_rparen {
+    while (tk != 41 && tk != 0) { next_token(); }
+}
+
+step skip_to_rbrace {
+    while (tk != 43 && tk != 0) { next_token(); }
+}
+
+step member_suffix {
+    if (tk == 46) {
+        next_token();
+        if (tk == 2) {
+            mbr_h_arg = tok_hash;
+            calc_member_offset();
+            cur_addr = cur_addr + cur_offset;
+            next_token();
+        }
+    }
+}
+
+step patch_word {
+    if (patch_pos < 1023) {
+        code[patch_pos] = emit_ad & 255;
+        code[patch_pos + 1] = (emit_ad >> 8) & 255;
+    }
+    if (out_addr != 0) {
+        *b:(out_addr + patch_pos) = emit_ad & 255;
+        *b:(out_addr + patch_pos + 1) = (emit_ad >> 8) & 255;
+    }
+}
+
+step patch_rel8 {
+    scratch0 = (code_len - patch_pos - 1) & 255;
+    if (patch_pos < 1024) {
+        code[patch_pos] = scratch0;
+    }
+    if (out_addr != 0) {
+        *b:(out_addr + patch_pos) = scratch0;
+    }
+}
+
+// =============================================================================
+// Scoped Symbol, Function & Struct Tables
+// =============================================================================
+step find_symbol {
+    cur_sym_idx = 255;
+    cur_addr = 0;
+    op_kind = 1;
+    op_size = 2;
+    sym_i = 0;
+    while (sym_i < sym_count) {
+        if (sym_hashes[sym_i] == sym_h_arg) {
+            if (sym_scope[sym_i] == cur_scope) {
+                cur_sym_idx = sym_i;
+                cur_addr = sym_addrs[sym_i];
+                if (cur_scope != 0) { cur_addr = cur_addr + sp_bias; op_kind = 2; }
+                if (sym_types[sym_i] == 5) { op_size = 1; }
+                return;
+            }
+            if (sym_scope[sym_i] == 0) {
+                cur_sym_idx = sym_i;
+                cur_addr = sym_addrs[sym_i];
+                op_kind = 1;
+                op_size = 2;
+                if (sym_types[sym_i] == 5) { op_size = 1; }
+            }
+        }
+        sym_i++;
+    }
+}
+
+step add_symbol {
+    if (sym_count >= 32) { if (status == 0) { print("?SYM\n"); } status = 1; return; }
+    scratch3 = 2;
+    if (decl_type == 5) { scratch3 = 1; }
+    if (decl_type >= 1 && decl_type <= 4) {
+        scratch3 = struct_sizes[decl_type - 1];
+        if (scratch3 == 0) { scratch3 = 2; }
+    }
+    sym_hashes[sym_count] = sym_h_arg;
+    sym_types[sym_count]  = decl_type;
+    sym_scope[sym_count]  = cur_scope;
+    sym_is_arg[sym_count] = adding_arg;
+    cur_sym_idx = sym_count;
+    if (cur_scope == 0) {
+        sym_addrs[sym_count] = next_addr;
+        cur_addr = next_addr;
+        next_addr = next_addr + scratch3;
+        if (next_addr > data_base + 256) { if (status == 0) { print("?NO MEMORY\n"); } status = 1; return; }
+    } else {
+        scratch2 = cur_scope - 1;
+        if (adding_arg != 0) {
+            sym_addrs[sym_count] = fn_arg_size[scratch2];
+            cur_addr = fn_arg_size[scratch2];
+            fn_arg_size[scratch2] = fn_arg_size[scratch2] + scratch3;
+            if (arg_total < 24) {
+                arg_sizes[arg_total] = scratch3;
+                arg_total++;
+                fn_argc[scratch2] = fn_argc[scratch2] + 1;
+            }
+        } else {
+            sym_addrs[sym_count] = fn_local_size[scratch2];
+            cur_addr = fn_local_size[scratch2];
+            fn_local_size[scratch2] = fn_local_size[scratch2] + scratch3;
+        }
+    }
+    sym_count++;
+}
+
+step find_func {
+    cur_sym_idx = 255;
+    sym_i = 0;
+    while (sym_i < fn_count) {
+        if (fn_hashes[sym_i] == sym_h_arg) {
+            cur_sym_idx = sym_i;
+            return;
+        }
+        sym_i++;
+    }
+}
+
+step calc_member_offset {
+    cur_offset = 0;
+    op_size = 2;
+    scratch2 = sym_types[cur_sym_idx];
+    if (scratch2 >= 1 && scratch2 <= 4) {
+        scratch2--;
+        scratch3 = struct_starts[scratch2];
+        scratch0 = scratch3 + struct_counts[scratch2];
+        while (scratch3 < scratch0) {
+            if (mbr_hashes[scratch3] == mbr_h_arg) {
+                cur_offset = mbr_offsets[scratch3];
+                op_size = mbr_sizes[scratch3];
+                return;
+            }
+            scratch3++;
+        }
+    }
+}
+
+// =============================================================================
+// Unified Table-Driven 65C02 Operand & Binary-Op Emitter
+// op_id: 0=LDA, 1=STA, 2=ADC, 3=SBC, 4=CMP, 5=EOR; op_hi: 0=lo, 1=hi
+// =============================================================================
+step emit_op {
+    if (op_id == 5 && op_hi != 0) {
+        if (op_size == 1 || (op_kind == 0 && (op_val >> 8) == 0)) { return; }
+    }
+    if (op_kind == 0) {
+        emit_opcode = op_imm[op_id];
+        emit_arg1 = op_val & 255;
+        if (op_hi != 0) { emit_arg1 = (op_val >> 8) & 255; }
+        emit_op1();
+        return;
+    }
+    if (op_hi != 0 && op_size == 1) {
+        emit_opcode = op_imm[op_id];
+        emit_arg1 = 0;
+        emit_op1();
+        return;
+    }
+    if (op_kind == 1) {
+        emit_opcode = op_abs[op_id];
+        emit_ad = op_val + op_hi;
+        emit_abs1();
+        return;
+    }
+    emit_opcode = 160; emit_arg1 = (op_val + op_hi) & 255; emit_op1(); // LDY #off
+    emit_opcode = op_ind[op_id]; emit_arg1 = zp_sp; emit_op1();        // OP (zp_sp),Y
+}
+
+step emit_lhs {
+    op_kind = lhs_kind; op_val = lhs_val; op_size = lhs_size;
+    emit_op();
+}
+
+step emit_rhs {
+    op_kind = rhs_kind; op_val = rhs_val; op_size = rhs_size;
+    emit_op();
+}
+
+step emit_dst {
+    op_id = 1;
+    op_kind = dst_kind; op_val = dst_addr; op_size = dst_size;
+    emit_op();
+}
+
+step emit_binop {
+    op_hi = 0;
+    op_id = 0; emit_lhs();
+    emit_opcode = alu_carry[alu_idx]; emit_op0();
+    op_id = 2 + alu_idx; emit_rhs();
+    emit_dst();
+    if (dst_size == 2) {
+        op_hi = 1;
+        op_id = 0; emit_lhs();
+        op_id = 2 + alu_idx; emit_rhs();
+        emit_dst();
+    }
+}
+
+// =============================================================================
+// Recursive-Descent Parser & Expression / Call / Condition Lowering
+// =============================================================================
+step parse_operand {
+    op_kind = 0;
+    op_val = 0;
+    op_size = 1;
+    if (tk == 1) { // Number
+        op_kind = 0;
+        op_val = tok_val;
+        if (tok_val > 255) { op_size = 2; }
+        next_token();
+        return;
+    }
+    if (tk == 2) { // Identifier (function call or variable/member)
+        sym_h_arg = tok_hash;
+        find_func();
+        if (cur_sym_idx != 255) {
+            next_token();
+            if (tk == 40) {
+                emit_call();
+                op_kind = 1;
+                op_val = data_base;
+                op_size = 2;
+            }
+            return;
+        }
+        find_symbol();
+        if (cur_sym_idx == 255) {
+            decl_type = 0;
+            adding_arg = 0;
+            add_symbol();
+            op_kind = 1;
+            if (cur_scope != 0) { op_kind = 2; }
+            op_size = 2;
+        }
+        scratch1 = op_size;
+        next_token();
+        member_suffix();
+        op_val = cur_addr;
+        op_size = scratch1;
+    }
+}
+
+step emit_call {
+    emit_ad = dst_kind; push_ctrl();
+    emit_ad = dst_addr; push_ctrl();
+    emit_ad = dst_size; push_ctrl();
+    emit_ad = cur_sym_idx; push_ctrl();
+    call_fn = cur_sym_idx;
+    next_token(); // consume '('
+
+    if (fn_arg_size[call_fn] > 0) {
+        emit_arg1 = fn_arg_size[call_fn]; emit_ad = sp_sub_addr; emit_sp_adj();
+        sp_bias = sp_bias + fn_arg_size[call_fn];
+    }
+
+    call_arg_idx = 0;
+    call_arg_off = 0;
+    while (tk != 41 && tk != 0 && status == 0) {
+        dst_kind = 2;
+        dst_addr = call_arg_off;
+        dst_size = arg_sizes[fn_arg_start[call_fn] + call_arg_idx];
+        if (dst_size == 0) { dst_size = 2; }
+        emit_ad = call_arg_idx; push_ctrl();
+        emit_ad = call_arg_off; push_ctrl();
+        emit_ad = dst_size; push_ctrl();
+        parse_expression();
+        pop_ctrl(); scratch0 = emit_ad;
+        pop_ctrl(); call_arg_off = emit_ad;
+        pop_ctrl(); call_arg_idx = emit_ad;
+        call_fn = ctrl_stk[ctrl_sp - 1];
+        call_arg_off = call_arg_off + scratch0;
+        call_arg_idx = call_arg_idx + 1;
+        if (tk == 45) { next_token(); } // ','
+    }
+    if (tk == 41) { next_token(); } // ')'
+
+    pop_ctrl(); call_fn = emit_ad;
+    if (fn_addrs[call_fn] != 0) {
+        emit_opcode = 32; emit_ad = fn_addrs[call_fn]; emit_abs1();
+    } else {
+        emit_opcode = 32; emit_ad = 0; emit_abs1();
+        if (fwd_count < 16) {
+            fwd_patches[fwd_count] = code_len - 2;
+            fwd_fn[fwd_count] = call_fn;
+            fwd_count++;
+        }
+    }
+
+    if (fn_arg_size[call_fn] > 0) {
+        emit_arg1 = fn_arg_size[call_fn]; emit_ad = sp_add_addr; emit_sp_adj();
+        sp_bias = sp_bias - fn_arg_size[call_fn];
+    }
+
+    pop_ctrl(); dst_size = emit_ad;
+    pop_ctrl(); dst_addr = emit_ad;
+    pop_ctrl(); dst_kind = emit_ad;
+}
+
+step parse_expression {
+    parse_operand();
+    lhs_kind = op_kind;
+    lhs_val  = op_val;
+    lhs_size = op_size;
+
+    if (tk == 20 || tk == 21) { // '+' or '-'
+        alu_idx = tk - 20;
+        next_token();
+        parse_operand();
+        rhs_kind = op_kind;
+        rhs_val  = op_val;
+        rhs_size = op_size;
+        emit_binop();
+        return;
+    }
+
+    // Simple copy: load LHS -> store DST
+    op_hi = 0;
+    op_id = 0; emit_lhs();
+    emit_dst();
+    if (dst_size == 2) {
+        op_hi = 1;
+        op_id = 0; emit_lhs();
+        emit_dst();
+    }
+}
+
+step parse_condition {
+    parse_operand();
+    lhs_kind = op_kind; lhs_val = op_val; lhs_size = op_size;
+    cond_op = tk;
+    next_token();
+    parse_operand();
+    rhs_kind = op_kind; rhs_val = op_val; rhs_size = op_size;
+
+    // Normalize '<=' (28) and '>' (29) by swapping operands -> '>=' / '<'
+    if (cond_op == 28 || cond_op == 29) {
+        scratch0 = lhs_kind; lhs_kind = rhs_kind; rhs_kind = scratch0;
+        scratch0 = lhs_val;  lhs_val  = rhs_val;  rhs_val  = scratch0;
+        scratch0 = lhs_size; lhs_size = rhs_size; rhs_size = scratch0;
+    }
+
+    is16 = 0;
+    if (lhs_size == 2 || rhs_size == 2) { is16 = 1; }
+    if (lhs_kind == 0 && lhs_val > 255) { is16 = 1; }
+    if (rhs_kind == 0 && rhs_val > 255) { is16 = 1; }
+
+    op_hi = 0;
+    if (is16 == 0) {
+        op_id = 0; emit_lhs();
+        op_id = 4; emit_rhs(); // CMP
+    } else {
+        if (cond_op == 25 || cond_op == 26) { // 16-bit == / !=
+            op_id = 0; emit_lhs();
+            op_id = 5; emit_rhs(); // EOR
+            emit_opcode = 141; emit_ad = data_base + 2; emit_abs1(); // STA sp_tmp
+            op_hi = 1;
+            op_id = 0; emit_lhs();
+            op_id = 5; emit_rhs();
+            emit_opcode = 13; emit_ad = data_base + 2; emit_abs1(); // ORA sp_tmp
+        } else { // 16-bit unsigned <, <=, >, >=
+            emit_opcode = 56; emit_op0(); // SEC
+            op_id = 0; emit_lhs();
+            op_id = 3; emit_rhs(); // SBC
+            op_hi = 1;
+            op_id = 0; emit_lhs();
+            op_id = 3; emit_rhs();
+        }
+    }
+
+    emit_opcode = cond_br[cond_op - 25]; emit_arg1 = 0; emit_op1();
+    cond_patch = code_len - 1;
+}
+
+step parse_block_or_stmt {
+    if (tk == 42) { // '{'
+        next_token();
+        while (tk != 43 && tk != 0 && status == 0) {
+            parse_statement();
+        }
+        if (tk == 43) { next_token(); }
+    } else {
+        parse_statement();
+    }
+}
+
+step parse_statement {
+    // 1. struct Tag { ... }; OR struct Tag var; (registered in Pass 1)
+    if (tk == 11) {
+        next_token();
+        if (tk == 2) {
+            next_token();
+            if (tk == 42) {
+                next_token();
+                skip_to_rbrace();
+                if (tk == 43) { next_token(); }
+                if (tk == 44) { next_token(); }
+                return;
+            }
+            if (tk == 2) { next_token(); }
+            if (tk == 44) { next_token(); }
+        }
+        return;
+    }
+
+    // 2. int (3) / char (12): Variable Decl OR Function Def/Proto
+    if (tk == 3 || tk == 12) {
+        decl_type = 0;
+        if (tk == 12) { decl_type = 5; }
+        next_token();
+        if (tk == 2) {
+            scratch1 = tok_hash;
+            next_token();
+            if (tk == 40) { // '(' -> function def or prototype
+                next_token();
+                skip_to_rparen();
+                if (tk == 41) { next_token(); }
+                if (tk == 44) { next_token(); return; } // prototype
+                sym_h_arg = scratch1;
+                find_func();
+                if (cur_sym_idx != 255) {
+                    cur_scope = cur_sym_idx + 1;
+                    cur_fn_local = fn_local_size[cur_sym_idx];
+                    fn_addrs[cur_sym_idx] = out_addr + code_len;
+                    if (scratch1 == 28645 && main_patch != 0) { // "main"
+                        patch_pos = main_patch;
+                        emit_ad = fn_addrs[cur_sym_idx];
+                        patch_word();
+                    }
+                    if (cur_fn_local > 0) {
+                        emit_arg1 = cur_fn_local; emit_ad = sp_sub_addr; emit_sp_adj();
+                    }
+                }
+                parse_block_or_stmt();
+                if (cur_fn_local > 0) {
+                    emit_arg1 = cur_fn_local; emit_ad = sp_add_addr; emit_sp_adj();
+                }
+                emit_b_val = $60; // safety RTS
+                emit_byte();
+                cur_scope = 0;
+                cur_fn_local = 0;
+                return;
+            }
+            // Local or global variable decl
+            sym_h_arg = scratch1;
+            find_symbol();
+            if (cur_sym_idx == 255) {
+                adding_arg = 0;
+                add_symbol();
+                op_kind = 1;
+                if (cur_scope != 0) { op_kind = 2; }
+                op_size = 2;
+                if (decl_type == 5) { op_size = 1; }
+            }
+            dst_kind = op_kind;
+            dst_addr = cur_addr;
+            dst_size = op_size;
+            if (tk == 24) { // '='
+                next_token();
+                parse_expression();
+            }
+            if (tk == 44) { next_token(); }
+            return;
+        }
+    }
+
+    // 3. Call / Assign / Inc / Dec
+    if (tk == 2) {
+        sym_h_arg = tok_hash;
+        find_func();
+        if (cur_sym_idx != 255) {
+            next_token();
+            if (tk == 40) {
+                dst_kind = 1; dst_addr = data_base; dst_size = 2;
+                emit_call();
+                if (tk == 44) { next_token(); }
+            }
+            return;
+        }
+        find_symbol();
+        if (cur_sym_idx == 255) {
+            decl_type = 0; adding_arg = 0;
+            add_symbol();
+            op_kind = 1;
+            if (cur_scope != 0) { op_kind = 2; }
+            op_size = 2;
+        }
+        dst_kind = op_kind;
+        next_token();
+        member_suffix();
+        dst_addr = cur_addr;
+        dst_size = op_size;
+        if (tk == 31 || tk == 32) { // '++' / '--'
+            alu_idx = tk - 31;
+            lhs_kind = dst_kind; lhs_val = dst_addr; lhs_size = dst_size;
+            rhs_kind = 0; rhs_val = 1; rhs_size = 1;
+            emit_binop();
+            next_token();
+            if (tk == 44) { next_token(); }
+            return;
+        }
+        if (tk == 24) { // '='
+            next_token();
+            parse_expression();
+            if (tk == 44) { next_token(); }
+            return;
+        }
+        return;
+    }
+
+    // 4. Compound block { ... }
+    if (tk == 42) {
+        parse_block_or_stmt();
+        return;
+    }
+
+    // 5. return expr;
+    if (tk == 8) {
+        next_token();
+        dst_kind = 1; dst_addr = data_base; dst_size = 2;
+        parse_expression();
+        if (tk == 44) { next_token(); }
+        if (cur_fn_local > 0) {
+            emit_arg1 = cur_fn_local; emit_ad = sp_add_addr; emit_sp_adj();
+        }
+        emit_b_val = $60; // RTS
+        emit_byte();
+        return;
+    }
+
+    // 6. print(expr); / println(expr);
+    if (tk == 9 || tk == 10) {
+        print_kind = tk;
+        next_token();
+        if (tk == 40) { next_token(); } else { print("?EXPR\n"); status = 1; return; }
+        dst_kind = 1; dst_addr = data_base; dst_size = 2;
+        parse_expression();
+        if (tk == 41) { next_token(); } else { print("?EXPR\n"); status = 1; return; }
+        if (print_np >= 8) { print("?PRINT\n"); status = 1; return; }
+        print_used = 1;
+        emit_opcode = 32; emit_ad = 0; emit_abs1(); // JSR print_u16 (patched at end)
+        print_patches[print_np] = code_len - 2;
+        print_np = print_np + 1;
+        if (print_kind == 10) {
+            emit_opcode = 169; emit_arg1 = 141; emit_op1();
+            emit_opcode = 32; emit_ad = cout_addr; emit_abs1();
+        }
+        if (tk == 44) { next_token(); }
+        return;
+    }
+
+    // 7. if (cond) stmt [else stmt]
+    if (tk == 4) {
+        next_token();
+        if (tk == 40) { next_token(); }
+        parse_condition();
+        if (tk == 41) { next_token(); }
+        emit_ad = cond_patch; push_ctrl();
+        parse_block_or_stmt();
+        if (tk == 5) { // else
+            emit_opcode = 128; emit_arg1 = 0; emit_op1(); // BRA
+            else_patch = code_len - 1;
+            pop_ctrl(); patch_pos = emit_ad;
+            patch_rel8();
+            emit_ad = else_patch; push_ctrl();
+            next_token();
+            parse_block_or_stmt();
+            pop_ctrl(); patch_pos = emit_ad;
+            patch_rel8();
+        } else {
+            pop_ctrl(); patch_pos = emit_ad;
+            patch_rel8();
+        }
+        return;
+    }
+
+    // 8. while (cond) stmt
+    if (tk == 6) {
+        next_token();
+        if (tk == 40) { next_token(); }
+        emit_ad = code_len; push_ctrl();
+        parse_condition();
+        if (tk == 41) { next_token(); }
+        emit_ad = cond_patch; push_ctrl();
+        parse_block_or_stmt();
+        pop_ctrl(); patch_pos = emit_ad;
+        pop_ctrl(); loop_start = emit_ad;
+        if ((code_len - loop_start) < 126) {
+            emit_b_val = 128; emit_byte();
+            emit_b_val = (loop_start - code_len - 1) & 255; emit_byte();
+        } else {
+            emit_opcode = 76; emit_ad = out_addr + loop_start; emit_abs1();
+        }
+        patch_rel8();
+        return;
+    }
+
+    next_token();
+}
+
+// =============================================================================
+// Pass 1: Scoped Symbol, Struct, Arg & Local Frame Size Discovery
+// =============================================================================
+step scan_symbols {
+    brace_depth = 0;
+    while (tk != 0 && status == 0) {
+        if (tk == 42) { // '{'
+            if (cur_scope != 0) {
+                brace_depth++;
+            }
+            next_token();
+        } else {
+        if (tk == 43) { // '}'
+            if (cur_scope != 0) {
+                brace_depth--;
+                if (brace_depth == 0) {
+                    scratch2 = cur_scope - 1;
+                    // Shift function parameters above locals: arg_off += local_size
+                    sym_i = 0;
+                    while (sym_i < sym_count) {
+                        if (sym_scope[sym_i] == cur_scope && sym_is_arg[sym_i] != 0) {
+                            sym_addrs[sym_i] = sym_addrs[sym_i] + fn_local_size[scratch2];
+                        }
+                        sym_i++;
+                    }
+                    if (fn_arg_size[scratch2] > 0 || fn_local_size[scratch2] > 0) {
+                        sp_used = 1;
+                    }
+                    cur_scope = 0;
+                }
+            }
+            next_token();
+        } else {
+        if (tk == 46) { // '.' member name
+            next_token();
+            if (tk == 2) { next_token(); }
+        } else {
+        if (tk == 11) { // 'struct'
+            next_token();
+            if (tk == 2) {
+                scratch1 = tok_hash;
+                next_token();
+                if (tk == 42) { // struct Tag { ... };
+                    next_token();
+                    if (struct_count < 4) {
+                        scratch0 = struct_count;
+                        struct_tags[scratch0] = scratch1;
+                        struct_starts[scratch0] = mbr_count;
+                        scratch2 = 0;
+                        scratch3 = 0;
+                        while (tk != 43 && tk != 0) {
+                            if (tk == 3 || tk == 12) {
+                                decl_type = 2;
+                                if (tk == 12) { decl_type = 1; }
+                                next_token();
+                                if (tk == 2) {
+                                    if (mbr_count < 16) {
+                                        mbr_hashes[mbr_count] = tok_hash;
+                                        mbr_offsets[mbr_count] = scratch2;
+                                        mbr_sizes[mbr_count] = decl_type;
+                                        mbr_count++;
+                                        scratch3++;
+                                        scratch2 = scratch2 + decl_type;
+                                    }
+                                    next_token();
+                                    if (tk == 44) { next_token(); }
+                                }
+                            } else {
+                                next_token();
+                            }
+                        }
+                        struct_sizes[struct_count] = scratch2;
+                        struct_counts[struct_count] = scratch3;
+                        struct_count++;
+                    } else {
+                        skip_to_rbrace();
+                    }
+                    if (tk == 43) { next_token(); }
+                    if (tk == 44) { next_token(); }
+                } else {
+                    if (tk == 2) { // struct Tag var;
+                        scratch0 = 0;
+                        emit_tmp = 0;
+                        while (scratch0 < struct_count) {
+                            if (struct_tags[scratch0] == scratch1) {
+                                emit_tmp = scratch0 + 1;
+                                scratch0 = struct_count;
+                            } else {
+                                scratch0++;
+                            }
+                        }
+                        sym_h_arg = tok_hash;
+                        decl_type = emit_tmp;
+                        adding_arg = 0;
+                        add_symbol();
+                        next_token();
+                        if (tk == 44) { next_token(); }
+                    }
+                }
+            }
+        } else {
+        if (tk == 3 || tk == 12) { // 'int' or 'char'
+            decl_type = 0;
+            if (tk == 12) { decl_type = 5; }
+            next_token();
+            if (tk == 2) {
+                scratch1 = tok_hash;
+                next_token();
+                if (tk == 40 && cur_scope == 0) { // '(' -> function declaration/prototype
+                    sym_h_arg = scratch1;
+                    find_func();
+                    if (cur_sym_idx == 255 && fn_count < 8) {
+                        cur_sym_idx = fn_count;
+                        fn_hashes[cur_sym_idx] = scratch1;
+                        fn_addrs[cur_sym_idx] = 0;
+                        fn_arg_size[cur_sym_idx] = 0;
+                        fn_local_size[cur_sym_idx] = 0;
+                        fn_arg_start[cur_sym_idx] = arg_total;
+                        fn_argc[cur_sym_idx] = 0;
+                        fn_count++;
+                    }
+                    if (scratch1 == 28645) { has_main = 1; } // "main"
+                    cur_scope = cur_sym_idx + 1;
+                    next_token(); // skip '('
+                    while (tk != 41 && tk != 0) {
+                        if (tk == 3 || tk == 12) {
+                            decl_type = 0;
+                            if (tk == 12) { decl_type = 5; }
+                            next_token();
+                            if (tk == 2) {
+                                sym_h_arg = tok_hash;
+                                adding_arg = 1;
+                                add_symbol();
+                                next_token();
+                            }
+                        } else {
+                            next_token();
+                        }
+                    }
+                    if (tk == 41) { next_token(); }
+                    if (tk == 44) { // ';' prototype only
+                        cur_scope = 0;
+                        next_token();
+                    } else {
+                        brace_depth = 0; // '{' increments to 1
+                    }
+                } else {
+                    sym_h_arg = scratch1;
+                    adding_arg = 0;
+                    add_symbol();
+                }
+            }
+        } else {
+        if (tk == 2) {
+            scratch1 = tok_hash;
+            next_token();
+            if (tk != 40) {
+                sym_h_arg = scratch1;
+                find_symbol();
+                if (cur_sym_idx == 255) {
+                    decl_type = 0; adding_arg = 0;
+                    add_symbol();
+                }
+            }
+        } else {
+            if (tk == 9 || tk == 10) {
+                print_used = 1;
+            }
+            next_token();
+        }
+        }
+        }
+        }
+        }
+        }
+    }
+}
+
+step compile_program {
+    src_pos    = 0;
+    code_len   = 0;
+    sym_count  = 0;
+    fn_count   = 0;
+    arg_total  = 0;
+    fwd_count  = 0;
+    has_main   = 0;
+    main_patch = 0;
+    ctrl_sp    = 0;
+    cur_scope  = 0;
+    cur_fn_local = 0;
+    sp_used    = 0;
+    sp_bias    = 0;
+    struct_count = 0;
+    mbr_count  = 0;
+    status     = 0;
+    print_used = 0;
+    print_np   = 0;
+    print_tmp  = 0;
+
+    if (zp_lomem == 0)      { zp_lomem = 105; }        // $69
+    if (zp_sp == 0)         { zp_sp = 111; }           // $6F
+    if (zp_himem == 0)      { zp_himem = 115; }        // $73
+    if (default_himem == 0) { default_himem = 38400; } // $9600
+    if (cout_addr == 0)     { cout_addr = 65005; }     // $FDED
+
+    data_base = out_addr + 3; // [data_base..+1] result, [+2] sp_tmp, [+3..] globals
+    next_addr = data_base + 3;
+
+    next_char();
+    next_token();
+    if (tk == 0) {
+        return;
+    }
+
+    // Pass 1: scoped symbols, structs, arg_size, local_size
+    scan_symbols();
+    if (status != 0) {
+        return;
+    }
+    if (print_used != 0) {
+        print_tmp = next_addr;
+        next_addr = next_addr + 4;
+    }
+
+    // Emit JMP _main placeholder + zero-initialized inline <data>
+    emit_opcode = 76; emit_ad = 0; emit_abs1(); // JMP _main (patched below)
+    jmp_main_patch = 1;
+    scratch0 = data_base;
+    while (scratch0 < next_addr) {
+        emit_b_val = 0;
+        emit_byte();
+        scratch0 = scratch0 + 1;
+    }
+
+    // Emit sp_sub / sp_add helpers when any function uses stack frames
+    if (sp_used != 0) {
+        sp_sub_addr = out_addr + code_len;
+        tpl_id = 0; emit_tpl();
+        tpl_id = 1; emit_tpl();
+        tpl_id = 2; emit_tpl();
+
+        sp_add_addr = out_addr + code_len;
+        tpl_id = 3; emit_tpl();
+        tpl_id = 4; emit_tpl();
+    }
+
+    // Patch JMP _main to current code_len and emit _main LOMEM/HIMEM/SP setup
+    patch_pos = jmp_main_patch;
+    emit_ad = out_addr + code_len;
+    patch_word();
+
+    tpl_id = 5; emit_tpl(); // LDA #0 + STA zp_lomem
+    emit_opcode = 169; emit_arg1 = 0; emit_op1(); // LDA #lomem_hi (patched at end)
+    lomem_patch = code_len - 1;
+    emit_opcode = 133; emit_arg1 = zp_lomem + 1; emit_op1(); // STA zp_lomem+1
+
+    tpl_id = 6; emit_tpl(); // LDA zp_himem + ORA zp_himem+1 + BNE +8
+    tpl_id = 7; emit_tpl(); // LDA #lo + STA + LDA #hi + STA (default_himem)
+    tpl_id = 8; emit_tpl(); // LDA zp_himem + STA zp_sp + LDA zp_himem+1 + STA zp_sp+1
+
+    if (has_main != 0) {
+        emit_opcode = 32; emit_ad = 0; emit_abs1(); // JSR main (backpatched)
+        main_patch = code_len - 2;
+        emit_opcode = 96; emit_op0(); // RTS
+    }
+
+    // Pass 2: reset lexer and emit 65C02 code
+    src_pos   = 0;
+    cur_scope = 0;
+    cur_fn_local = 0;
+    sp_bias   = 0;
+    next_char();
+    next_token();
+
+    while (tk != 0 && status == 0) {
+        parse_statement();
+    }
+
+    // Backpatch forward function calls
+    scratch0 = 0;
+    while (scratch0 < fwd_count) {
+        patch_pos = fwd_patches[scratch0];
+        emit_ad = fn_addrs[fwd_fn[scratch0]];
+        patch_word();
+        scratch0++;
+    }
+
+    if (status == 0 && print_used != 0) {
+        scratch1 = out_addr + code_len;
+        scratch0 = 0;
+        while (scratch0 < print_np) {
+            patch_pos = print_patches[scratch0];
+            emit_ad = scratch1;
+            patch_word();
+            scratch0++;
+        }
+        emit_print_u16();
+    }
+
+    // Patch LOMEM high byte to next 256-byte page after program end
+    scratch0 = ((out_addr + code_len + 255) >> 8) & 255;
+    if (lomem_patch < 1024) {
+        code[lomem_patch] = scratch0;
+    }
+    if (out_addr != 0) {
+        *b:(out_addr + lomem_patch) = scratch0;
+    }
+}
+
+// =============================================================================
+// print_u16 runtime (table-driven decimal conversion via cout_addr)
+// =============================================================================
+step emit_print_u16 {
+    tpl_id = 9; emit_tpl();
+    tpl_id = 10; emit_tpl();
+    tpl_id = 11; emit_tpl();
+    tpl_id = 12; emit_tpl();
+    emit_tmp = code_len - 1;
+    tpl_id = 13; emit_tpl();
+    patch_pos = emit_tmp;
+    patch_rel8();
+
+    scratch3 = 0;
+    while (scratch3 < 4) {
+        scratch1 = dec_lo[scratch3];
+        scratch2 = dec_hi[scratch3];
+        tpl_id = 14; emit_tpl();
+        tpl_jt = out_addr + code_len;
+        tpl_id = 15; emit_tpl();
+        tpl_id = 16; emit_tpl();
+        tpl_id = 17; emit_tpl();
+        emit_tmp = code_len - 1;
+        tpl_id = 18; emit_tpl();
+        patch_pos = emit_tmp;
+        patch_rel8();
+        tpl_id = 19; emit_tpl();
+        tpl_id = 20; emit_tpl();
+        tpl_id = 21; emit_tpl();
+        tpl_id = 22; emit_tpl();
+        emit_tmp = code_len - 1;
+        tpl_id = 23; emit_tpl();
+        tpl_id = 24; emit_tpl();
+        patch_pos = emit_tmp;
+        patch_rel8();
+        scratch3 = scratch3 + 1;
+    }
+    tpl_id = 25; emit_tpl();
+    tpl_id = 26; emit_tpl();
+}
+
+export step run {
+    compile_program();
+    return status;
+}

@@ -1,6 +1,6 @@
 # CxC (Sexy) — High-Level Assembler (HLA), 6502/65C02 Compiler & Virtual Architecture
 
-**Specification:** CxC Language Reference v2.11.9  
+**Specification:** CxC Language Reference v2.11.10  
 **Target Architecture:** MOS 6502 (NMOS) / MOS 65C02 (CMOS) / CxC Virtual Machine (`cxcm`)  
 **Distribution:** Standalone C99 Edition (Zero External Dependencies)  
 

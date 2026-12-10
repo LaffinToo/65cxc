@@ -1,8 +1,18 @@
 # CxC (Sexy) Constrained Systems Language — Roadmap & Architecture Specification
 
-**Document Identifier:** CXC-STANDALONE-ROADMAP-v2.11.9  
+**Document Identifier:** CXC-STANDALONE-ROADMAP-v2.11.10  
 **Target Platform:** MOS 6502 (NMOS) / W65C02S (CMOS) / CxC Virtual Machine (`cxcm`)  
 **Core Directive:** Self-contained, zero-dependency High-Level Assembler (HLA), optimizing compiler, and W65C02S headless virtual machine emulator.
+
+---
+
+## 🚀 Completed Flagship Milestones: v2.11.10 Optimizer Shift-Count Fix & Bit-Tagged `cxc-c`
+
+- [x] **1. Host Optimizer Strength-Reduction Fix (`src/cxc_optimizer.c`)**
+  - [x] Fixed `* 2`, `* 4`, and `/ 2` strength reduction to rewrite `LOAD_IMM` to shift count `1` / `2` (`OP_SHL` / `OP_SHR`) instead of setting `OP_NOP` + `r_src = 0` (which shifted by register `t0`).
+- [x] **2. Bit-Tagged & Chunked `cxc-c` Refinements (`apps/cxc-c.cxc`, `apps/cxc-c.tpl.cxc`, `docs/CXC_C_MANUAL.md`)**
+  - [x] Consolidated `apps/cxc-c.cxc` emitters into bit-tagged `tpl_code[174]` + `emit_tpl`, and fixed `emit_op` high-byte handling for 8-bit `char` operands to honor `op_id` (`LDA`/`ADC`/`SBC`/`CMP`/`EOR #0`).
+  - [x] Added chunked-template variant `apps/cxc-c.tpl.cxc` and updated `docs/CXC_C_MANUAL.md`.
 
 ---
 

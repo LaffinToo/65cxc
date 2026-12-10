@@ -1,11 +1,11 @@
 # cxc -- Lineage, Provenance & Attribution
 
-> **Version:** 2.11.9  
+> **Version:** 2.11.10  
 > **Classification:** `project`  
 > **Author:** Luis Espinoza  
 > **License:** MIT  
-> **Git Commit:** `4999165` (branch: `master`)  
-> **Generated:** 2026-12-09  
+> **Git Commit:** `547645c` (branch: `master`)  
+> **Generated:** 2026-12-10  
 
 ---
 
@@ -14,9 +14,9 @@
 | Chain Layer | OuroHash OH-256 Hash |
 | :--- | :--- |
 | **Author Identity Hash** | `a0d7e5f35727287c0141c24495340062fb71407dea287b5addf62cdd48966397` |
-| **Source Graph Code Hash** | `d1acc4f7055f468da43a349e17c5e4fd392a6e34107b1275d3a5f78df525e6da` |
-| **Project Manifest Hash** | `3af429410470337560428d40f8c9f49c7fad25b740472dca8ceb071920c42f11` |
-| **Lineage Provenance Hash** | `d0d4ecd2bc8101bc7860663dc62864dff3c8fa1cca13e003f3758e54278ccb3f` |
+| **Source Graph Code Hash** | `190e35d620a04a84c875ce60ede3bd5f71714591b4e0a954c5306246c1f64307` |
+| **Project Manifest Hash** | `335191a6b2459ef5eed561b3c8fc621a6803b6f13d040ada0c5415de51f783cf` |
+| **Lineage Provenance Hash** | `367557219188d954c8f680f68b949af2a2cfe84298a46a359f5c4f81d94c0d5f` |
 
 ---
 

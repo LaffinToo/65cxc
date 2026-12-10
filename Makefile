@@ -31,7 +31,7 @@ OBJ_DIR = $(BUILD_DIR)/obj
 TEST_DIR = $(BUILD_DIR)/tests
 RELEASE_DIR ?= ../release
 
-TARGET = $(BIN_DIR)/cxc.exe
+TARGET = $(BIN_DIR)/65cxc
 VERSION := $(shell awk -F'[=;#]' '/^[ \t]*version[ \t]*=/{gsub(/[ \t\r]/,"",$$2); print $$2; exit}' clcl.tini)
 
 ifeq ($(OS),Windows_NT)
@@ -46,7 +46,7 @@ SRCS = src/main.c src/cxc_api.c src/cxc_codegen_lens.c src/cxc_lexer.c src/cxc_o
 OBJS = $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(SRCS))
 
 # --- Shell & Filesystem Helpers -----------------------------------------------
-SHELL := sh.exe
+SHELL := sh
 MKDIR = mkdir -p $(1)
 RM = rm -rf
 

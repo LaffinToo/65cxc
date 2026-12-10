@@ -1,5 +1,5 @@
 // =============================================================================
-// cxc-c.cxc -- Native Small-C Compiler in Pure CxC (HIMEM/LOMEM Stack ABI)
+// cxc-c.cxc -- Native Small-C Compiler in Pure CxC (HIMEM/LOMEM Stack ABI + bit-tagged templates)
 //   - Configurable ZP bases: zp_lomem ($69), zp_sp ($6F), zp_himem ($73),
 //     default_himem ($9600), cout_addr ($FDED).
 //   - 2-pass layout: JMP _main / <data> / sp_sub & sp_add / _main / code.
@@ -94,9 +94,15 @@ packet CompilerState {
     b:print_used,
     b:print_kind,
     w:print_tmp,
-    b:emit_opcode,
     b:emit_b_val,
-    b:emit_arg1,
+    // Bit-tagged emitter state (single emit_tpl loop replaces emit_op0/1/abs1/sp_adj/ptmp).
+    // Uses scratch0 only; scratch1-3 + emit_ad survive across calls.
+    w:tpl_off,
+    w:tpl_arg,
+    w:tpl_bits,
+    w:tpl_cptr,
+    w:tpl_slot,
+    w:tpl_len,
     b:op_id,
     b:op_hi,
     w:emit_ad,
@@ -110,11 +116,9 @@ packet CompilerState {
     table w kw_hashes[10] = [ 52555, 3567, 15593, 14425, 49319, 24416, 2285, 1671, 56549, 4318 ],
     table b rel_chars[3]  = [ 61, 60, 62 ],
     table b rel_tokens[3] = [ 24, 27, 29 ],
-    table b alu_carry[2]  = [ 24, 56 ],
-    table b op_imm[6]     = [ 169, 0, 105, 233, 201, 73 ],
-    table b op_abs[6]     = [ 173, 141, 109, 237, 205, 77 ],
-    table b op_ind[6]     = [ 177, 145, 113, 241, 209, 81 ],
-    table b cond_br[6]    = [ 208, 240, 176, 144, 176, 144 ],
+    // Bit-tagged stream templates: [Len,bits_lo,bits_hi,...charbytes], LSB-first.
+    // 00=lit,01=lo,10=hi,11=word. Absolute backend + ZP ptr traffic + (zp),Y frames.
+    table b tpl_code[174] = [ 2, 4, 0, 169, 2, 4, 0, 105, 2, 4, 0, 233, 2, 4, 0, 201, 2, 4, 0, 73, 2, 12, 0, 173, 2, 12, 0, 141, 2, 12, 0, 109, 2, 12, 0, 237, 2, 12, 0, 205, 2, 12, 0, 77, 2, 4, 0, 160, 2, 4, 0, 177, 2, 4, 0, 145, 2, 4, 0, 113, 2, 4, 0, 241, 2, 4, 0, 209, 2, 4, 0, 81, 2, 4, 0, 165, 2, 4, 0, 133, 2, 4, 0, 5, 2, 4, 0, 198, 2, 4, 0, 230, 1, 0, 0, 24, 1, 0, 0, 56, 1, 0, 0, 96, 2, 4, 0, 208, 2, 4, 0, 240, 2, 4, 0, 176, 2, 4, 0, 144, 2, 4, 0, 128, 2, 12, 0, 76, 2, 12, 0, 32, 3, 16, 0, 24, 105, 3, 48, 0, 24, 109, 3, 16, 0, 24, 113, 3, 16, 0, 56, 233, 3, 48, 0, 56, 237, 3, 16, 0, 56, 241, 2, 12, 0, 13, 2, 12, 0, 238, 2, 4, 0, 101 ],
     table b dec_lo[4]     = [ 16, 232, 100, 10 ],
     table b dec_hi[4]     = [ 39, 3, 0, 0 ],
 
@@ -154,11 +158,7 @@ step next_char;
 step skip_whitespace;
 step next_token;
 step emit_byte;
-step emit_op0;
-step emit_op1;
-step emit_abs1;
-step emit_sp_adj;
-step emit_ptmp;
+step emit_tpl;
 step push_ctrl;
 step pop_ctrl;
 step patch_word;
@@ -343,35 +343,39 @@ step emit_byte {
     code_len++;
 }
 
-step emit_op0 {
-    emit_b_val = emit_opcode;
-    emit_byte();
-}
-
-step emit_op1 {
-    emit_b_val = emit_opcode;
-    emit_byte();
-    emit_b_val = emit_arg1;
-    emit_byte();
-}
-
-step emit_abs1 {
-    emit_b_val = emit_opcode;
-    emit_byte();
-    emit_b_val = emit_ad & 255;
-    emit_byte();
-    emit_b_val = (emit_ad >> 8) & 255;
-    emit_byte();
-}
-
-step emit_sp_adj {
-    emit_opcode = 169; emit_op1();
-    emit_opcode = 32;  emit_abs1();
-}
-
-step emit_ptmp {
-    emit_ad = print_tmp + emit_arg1;
-    emit_abs1();
+// Stream-driven bit-tagged emitter. tpl_code entry: [Len,bits_lo,bits_hi,...charbytes].
+// Tags LSB-first: 00=lit,01=lo,10=hi,11=word. Uses scratch0 only.
+step emit_tpl {
+    scratch0 = tpl_code[tpl_off + 2] * 256;
+    tpl_bits = tpl_code[tpl_off + 1] + scratch0;
+    tpl_cptr = tpl_off + 3;
+    tpl_len = tpl_code[tpl_off];
+    tpl_slot = 0;
+    while (tpl_slot < tpl_len) {
+        scratch0 = tpl_bits & 3;
+        if (scratch0 == 0) {
+            emit_b_val = tpl_code[tpl_cptr];
+            emit_byte();
+            tpl_cptr = tpl_cptr + 1;
+        } else {
+            if (scratch0 == 1) {
+                emit_b_val = tpl_arg & 255;
+                emit_byte();
+            } else {
+                if (scratch0 == 2) {
+                    emit_b_val = (tpl_arg >> 8) & 255;
+                    emit_byte();
+                } else {
+                    emit_b_val = tpl_arg & 255;
+                    emit_byte();
+                    emit_b_val = (tpl_arg >> 8) & 255;
+                    emit_byte();
+                }
+            }
+        }
+        tpl_bits = tpl_bits >> 2;
+        tpl_slot = tpl_slot + 1;
+    }
 }
 
 step push_ctrl {
@@ -512,27 +516,28 @@ step emit_op {
     if (op_id == 5 && op_hi != 0) {
         if (op_size == 1 || (op_kind == 0 && (op_val >> 8) == 0)) { return; }
     }
-    if (op_kind == 0) {
-        emit_opcode = op_imm[op_id];
-        emit_arg1 = op_val & 255;
-        if (op_hi != 0) { emit_arg1 = (op_val >> 8) & 255; }
-        emit_op1();
-        return;
-    }
-    if (op_hi != 0 && op_size == 1) {
-        emit_opcode = op_imm[op_id];
-        emit_arg1 = 0;
-        emit_op1();
+    if (op_kind == 0 || (op_hi != 0 && op_size == 1)) {
+        if (op_id == 1) { return; }
+        // imm (or zero-extended hi byte of 8-bit): LDA#0 / ADC#4 / SBC#8 / CMP#12 / EOR#16
+        if (op_id == 0) { tpl_off = 0; }
+        if (op_id == 2) { tpl_off = 4; }
+        if (op_id == 3) { tpl_off = 8; }
+        if (op_id == 4) { tpl_off = 12; }
+        if (op_id == 5) { tpl_off = 16; }
+        tpl_arg = 0;
+        if (op_kind == 0) {
+            tpl_arg = op_val & 255;
+            if (op_hi != 0) { tpl_arg = (op_val >> 8) & 255; }
+        }
+        emit_tpl();
         return;
     }
     if (op_kind == 1) {
-        emit_opcode = op_abs[op_id];
-        emit_ad = op_val + op_hi;
-        emit_abs1();
+        tpl_off = 20 + op_id * 4; tpl_arg = op_val + op_hi; emit_tpl(); // abs
         return;
     }
-    emit_opcode = 160; emit_arg1 = (op_val + op_hi) & 255; emit_op1(); // LDY #off
-    emit_opcode = op_ind[op_id]; emit_arg1 = zp_sp; emit_op1();        // OP (zp_sp),Y
+    tpl_off = 44; tpl_arg = (op_val + op_hi) & 255; emit_tpl(); // LDY #off
+    tpl_off = 48 + op_id * 4; tpl_arg = zp_sp; emit_tpl(); // OP (zp_sp),Y
 }
 
 step emit_lhs {
@@ -554,7 +559,8 @@ step emit_dst {
 step emit_binop {
     op_hi = 0;
     op_id = 0; emit_lhs();
-    emit_opcode = alu_carry[alu_idx]; emit_op0();
+    if (alu_idx == 0) { tpl_off = 92; } else { tpl_off = 96; }
+    tpl_arg = 0; emit_tpl(); // CLC / SEC
     op_id = 2 + alu_idx; emit_rhs();
     emit_dst();
     if (dst_size == 2) {
@@ -624,7 +630,7 @@ step emit_call {
     next_token(); // consume '('
 
     if (fn_arg_size[call_fn] > 0) {
-        emit_arg1 = fn_arg_size[call_fn]; emit_ad = sp_sub_addr; emit_sp_adj();
+        tpl_off = 0; tpl_arg = fn_arg_size[call_fn]; emit_tpl(); tpl_off = 128; tpl_arg = sp_sub_addr; emit_tpl();
         sp_bias = sp_bias + fn_arg_size[call_fn];
     }
 
@@ -651,9 +657,9 @@ step emit_call {
 
     pop_ctrl(); call_fn = emit_ad;
     if (fn_addrs[call_fn] != 0) {
-        emit_opcode = 32; emit_ad = fn_addrs[call_fn]; emit_abs1();
+        tpl_off = 128; tpl_arg = fn_addrs[call_fn]; emit_tpl();
     } else {
-        emit_opcode = 32; emit_ad = 0; emit_abs1();
+        tpl_off = 128; tpl_arg = 0; emit_tpl();
         if (fwd_count < 16) {
             fwd_patches[fwd_count] = code_len - 2;
             fwd_fn[fwd_count] = call_fn;
@@ -662,7 +668,7 @@ step emit_call {
     }
 
     if (fn_arg_size[call_fn] > 0) {
-        emit_arg1 = fn_arg_size[call_fn]; emit_ad = sp_add_addr; emit_sp_adj();
+        tpl_off = 0; tpl_arg = fn_arg_size[call_fn]; emit_tpl(); tpl_off = 128; tpl_arg = sp_add_addr; emit_tpl();
         sp_bias = sp_bias - fn_arg_size[call_fn];
     }
 
@@ -727,13 +733,13 @@ step parse_condition {
         if (cond_op == 25 || cond_op == 26) { // 16-bit == / !=
             op_id = 0; emit_lhs();
             op_id = 5; emit_rhs(); // EOR
-            emit_opcode = 141; emit_ad = data_base + 2; emit_abs1(); // STA sp_tmp
+            tpl_off = 24; tpl_arg = data_base + 2; emit_tpl(); // STA sp_tmp
             op_hi = 1;
             op_id = 0; emit_lhs();
             op_id = 5; emit_rhs();
-            emit_opcode = 13; emit_ad = data_base + 2; emit_abs1(); // ORA sp_tmp
+            tpl_off = 162; tpl_arg = data_base + 2; emit_tpl(); // ORA sp_tmp
         } else { // 16-bit unsigned <, <=, >, >=
-            emit_opcode = 56; emit_op0(); // SEC
+            tpl_off = 96; tpl_arg = 0; emit_tpl(); // SEC
             op_id = 0; emit_lhs();
             op_id = 3; emit_rhs(); // SBC
             op_hi = 1;
@@ -742,7 +748,13 @@ step parse_condition {
         }
     }
 
-    emit_opcode = cond_br[cond_op - 25]; emit_arg1 = 0; emit_op1();
+    if (cond_op == 25) { tpl_off = 104; }
+        if (cond_op == 26) { tpl_off = 108; }
+        if (cond_op == 27) { tpl_off = 112; }
+        if (cond_op == 28) { tpl_off = 116; }
+        if (cond_op == 29) { tpl_off = 112; }
+        if (cond_op == 30) { tpl_off = 116; }
+        tpl_arg = 0; emit_tpl();
     cond_patch = code_len - 1;
 }
 
@@ -802,15 +814,14 @@ step parse_statement {
                         patch_word();
                     }
                     if (cur_fn_local > 0) {
-                        emit_arg1 = cur_fn_local; emit_ad = sp_sub_addr; emit_sp_adj();
+                        tpl_off = 0; tpl_arg = cur_fn_local; emit_tpl(); tpl_off = 128; tpl_arg = sp_sub_addr; emit_tpl();
                     }
                 }
                 parse_block_or_stmt();
                 if (cur_fn_local > 0) {
-                    emit_arg1 = cur_fn_local; emit_ad = sp_add_addr; emit_sp_adj();
+                    tpl_off = 0; tpl_arg = cur_fn_local; emit_tpl(); tpl_off = 128; tpl_arg = sp_add_addr; emit_tpl();
                 }
-                emit_b_val = $60; // safety RTS
-                emit_byte();
+                tpl_off = 100; tpl_arg = 0; emit_tpl(); // RTS
                 cur_scope = 0;
                 cur_fn_local = 0;
                 return;
@@ -904,10 +915,9 @@ step parse_statement {
         parse_expression();
         if (tk == 44) { next_token(); }
         if (cur_fn_local > 0) {
-            emit_arg1 = cur_fn_local; emit_ad = sp_add_addr; emit_sp_adj();
+            tpl_off = 0; tpl_arg = cur_fn_local; emit_tpl(); tpl_off = 128; tpl_arg = sp_add_addr; emit_tpl();
         }
-        emit_b_val = $60; // RTS
-        emit_byte();
+        tpl_off = 100; tpl_arg = 0; emit_tpl(); // RTS
         return;
     }
 
@@ -921,12 +931,12 @@ step parse_statement {
         if (tk == 41) { next_token(); } else { print("?EXPR\n"); status = 1; return; }
         if (print_np >= 8) { print("?PRINT\n"); status = 1; return; }
         print_used = 1;
-        emit_opcode = 32; emit_ad = 0; emit_abs1(); // JSR print_u16 (patched at end)
+        tpl_off = 128; tpl_arg = 0; emit_tpl(); // JSR print_u16 (patched at end)
         print_patches[print_np] = code_len - 2;
         print_np = print_np + 1;
         if (print_kind == 10) {
-            emit_opcode = 169; emit_arg1 = 141; emit_op1();
-            emit_opcode = 32; emit_ad = cout_addr; emit_abs1();
+            tpl_off = 0; tpl_arg = 141; emit_tpl();
+            tpl_off = 128; tpl_arg = cout_addr; emit_tpl();
         }
         if (tk == 44) { next_token(); }
         return;
@@ -941,7 +951,7 @@ step parse_statement {
         emit_ad = cond_patch; push_ctrl();
         parse_block_or_stmt();
         if (tk == 5) { // else
-            emit_opcode = 128; emit_arg1 = 0; emit_op1(); // BRA
+            tpl_off = 120; tpl_arg = 0; emit_tpl(); // BRA
             else_patch = code_len - 1;
             pop_ctrl(); patch_pos = emit_ad;
             patch_rel8();
@@ -969,10 +979,9 @@ step parse_statement {
         pop_ctrl(); patch_pos = emit_ad;
         pop_ctrl(); loop_start = emit_ad;
         if ((code_len - loop_start) < 126) {
-            emit_b_val = 128; emit_byte();
-            emit_b_val = (loop_start - code_len - 1) & 255; emit_byte();
+            tpl_arg = (loop_start - code_len - 2) & 255; tpl_off = 120; emit_tpl(); // BRA
         } else {
-            emit_opcode = 76; emit_ad = out_addr + loop_start; emit_abs1();
+            tpl_off = 124; tpl_arg = out_addr + loop_start; emit_tpl();
         }
         patch_rel8();
         return;
@@ -1206,7 +1215,7 @@ step compile_program {
     }
 
     // Emit JMP _main placeholder + zero-initialized inline <data>
-    emit_opcode = 76; emit_ad = 0; emit_abs1(); // JMP _main (patched below)
+    tpl_off = 124; tpl_arg = 0; emit_tpl(); // JMP _main (patched below)
     jmp_main_patch = 1;
     scratch0 = data_base;
     while (scratch0 < next_addr) {
@@ -1218,22 +1227,22 @@ step compile_program {
     // Emit sp_sub / sp_add helpers when any function uses stack frames
     if (sp_used != 0) {
         sp_sub_addr = out_addr + code_len;
-        emit_opcode = 141; emit_ad = data_base + 2; emit_abs1(); // STA sp_tmp
-        emit_opcode = 56;  emit_op0(); // SEC
-        emit_opcode = 165; emit_arg1 = zp_sp; emit_op1(); // LDA zp_sp
-        emit_opcode = 237; emit_ad = data_base + 2; emit_abs1(); // SBC sp_tmp
-        emit_opcode = 133; emit_arg1 = zp_sp; emit_op1(); // STA zp_sp
-        emit_opcode = 176; emit_arg1 = 2; emit_op1(); // BCS +2
-        emit_opcode = 198; emit_arg1 = zp_sp + 1; emit_op1(); // DEC zp_sp+1
-        emit_opcode = 96;  emit_op0(); // RTS
+        tpl_off = 24; tpl_arg = data_base + 2; emit_tpl(); // STA sp_tmp
+        tpl_off = 96; tpl_arg = 0; emit_tpl(); // SEC
+        tpl_off = 72; tpl_arg = zp_sp; emit_tpl(); // LDA zp_sp
+        tpl_off = 32; tpl_arg = data_base + 2; emit_tpl(); // SBC sp_tmp
+        tpl_off = 76; tpl_arg = zp_sp; emit_tpl(); // STA zp_sp
+        tpl_off = 112; tpl_arg = 2; emit_tpl(); // BCS +2
+        tpl_off = 84; tpl_arg = zp_sp + 1; emit_tpl(); // DEC zp_sp+1
+        tpl_off = 100; tpl_arg = 0; emit_tpl(); // RTS
 
         sp_add_addr = out_addr + code_len;
-        emit_opcode = 24;  emit_op0(); // CLC
-        emit_opcode = 101; emit_arg1 = zp_sp; emit_op1(); // ADC zp_sp
-        emit_opcode = 133; emit_arg1 = zp_sp; emit_op1(); // STA zp_sp
-        emit_opcode = 144; emit_arg1 = 2; emit_op1(); // BCC +2
-        emit_opcode = 230; emit_arg1 = zp_sp + 1; emit_op1(); // INC zp_sp+1
-        emit_opcode = 96;  emit_op0(); // RTS
+        tpl_off = 92; tpl_arg = 0; emit_tpl(); // CLC
+        tpl_off = 170; tpl_arg = zp_sp; emit_tpl(); // ADC zp_sp
+        tpl_off = 76; tpl_arg = zp_sp; emit_tpl(); // STA zp_sp
+        tpl_off = 116; tpl_arg = 2; emit_tpl(); // BCC +2
+        tpl_off = 88; tpl_arg = zp_sp + 1; emit_tpl(); // INC zp_sp+1
+        tpl_off = 100; tpl_arg = 0; emit_tpl(); // RTS
     }
 
     // Patch JMP _main to current code_len and emit _main LOMEM/HIMEM/SP setup
@@ -1241,29 +1250,29 @@ step compile_program {
     emit_ad = out_addr + code_len;
     patch_word();
 
-    emit_opcode = 169; emit_arg1 = 0; emit_op1(); // LDA #0
-    emit_opcode = 133; emit_arg1 = zp_lomem; emit_op1(); // STA zp_lomem
-    emit_opcode = 169; emit_arg1 = 0; emit_op1(); // LDA #lomem_hi (patched at end)
+    tpl_off = 0; tpl_arg = 0; emit_tpl(); // LDA #0
+    tpl_off = 76; tpl_arg = zp_lomem; emit_tpl(); // STA zp_lomem
+    tpl_off = 0; tpl_arg = 0; emit_tpl(); // LDA #lomem_hi (patched at end)
     lomem_patch = code_len - 1;
-    emit_opcode = 133; emit_arg1 = zp_lomem + 1; emit_op1(); // STA zp_lomem+1
+    tpl_off = 76; tpl_arg = zp_lomem + 1; emit_tpl(); // STA zp_lomem+1
 
-    emit_opcode = 165; emit_arg1 = zp_himem; emit_op1(); // LDA zp_himem
-    emit_opcode = 5;   emit_arg1 = zp_himem + 1; emit_op1(); // ORA zp_himem+1
-    emit_opcode = 208; emit_arg1 = 8; emit_op1(); // BNE +8
-    emit_opcode = 169; emit_arg1 = default_himem & 255; emit_op1();
-    emit_opcode = 133; emit_arg1 = zp_himem; emit_op1();
-    emit_opcode = 169; emit_arg1 = (default_himem >> 8) & 255; emit_op1();
-    emit_opcode = 133; emit_arg1 = zp_himem + 1; emit_op1();
+    tpl_off = 72; tpl_arg = zp_himem; emit_tpl(); // LDA zp_himem
+    tpl_off = 80; tpl_arg = zp_himem + 1; emit_tpl(); // ORA zp_himem+1
+    tpl_off = 104; tpl_arg = 8; emit_tpl(); // BNE +8
+    tpl_off = 0; tpl_arg = default_himem & 255; emit_tpl();
+    tpl_off = 76; tpl_arg = zp_himem; emit_tpl();
+    tpl_off = 0; tpl_arg = (default_himem >> 8) & 255; emit_tpl();
+    tpl_off = 76; tpl_arg = zp_himem + 1; emit_tpl();
 
-    emit_opcode = 165; emit_arg1 = zp_himem; emit_op1(); // LDA zp_himem
-    emit_opcode = 133; emit_arg1 = zp_sp; emit_op1(); // STA zp_sp
-    emit_opcode = 165; emit_arg1 = zp_himem + 1; emit_op1(); // LDA zp_himem+1
-    emit_opcode = 133; emit_arg1 = zp_sp + 1; emit_op1(); // STA zp_sp+1
+    tpl_off = 72; tpl_arg = zp_himem; emit_tpl(); // LDA zp_himem
+    tpl_off = 76; tpl_arg = zp_sp; emit_tpl(); // STA zp_sp
+    tpl_off = 72; tpl_arg = zp_himem + 1; emit_tpl(); // LDA zp_himem+1
+    tpl_off = 76; tpl_arg = zp_sp + 1; emit_tpl(); // STA zp_sp+1
 
     if (has_main != 0) {
-        emit_opcode = 32; emit_ad = 0; emit_abs1(); // JSR main (backpatched)
+        tpl_off = 128; tpl_arg = 0; emit_tpl(); // JSR main (backpatched)
         main_patch = code_len - 2;
-        emit_opcode = 96; emit_op0(); // RTS
+        tpl_off = 100; tpl_arg = 0; emit_tpl(); // RTS
     }
 
     // Pass 2: reset lexer and emit 65C02 code
@@ -1313,67 +1322,67 @@ step compile_program {
 // print_u16 runtime (table-driven decimal conversion via cout_addr)
 // =============================================================================
 step emit_print_u16 {
-    emit_opcode = 173; emit_ad = data_base; emit_abs1();
-    emit_opcode = 141; emit_arg1 = 0; emit_ptmp();
-    emit_opcode = 173; emit_ad = data_base + 1; emit_abs1();
-    emit_opcode = 141; emit_arg1 = 1; emit_ptmp();
-    emit_opcode = 169; emit_arg1 = 0; emit_op1();
-    emit_opcode = 141; emit_arg1 = 3; emit_ptmp();
-    emit_opcode = 173; emit_arg1 = 0; emit_ptmp();
-    emit_opcode = 13;  emit_arg1 = 1; emit_ptmp();
-    emit_opcode = 208; emit_arg1 = 0; emit_op1();
-    scratch0 = code_len - 1;
-    emit_opcode = 169; emit_arg1 = 48; emit_op1();
-    emit_opcode = 32;  emit_ad = cout_addr; emit_abs1();
-    emit_opcode = 96;  emit_op0();
-    patch_pos = scratch0; patch_rel8();
+    tpl_off = 20; tpl_arg = data_base; emit_tpl();
+    tpl_off = 24; tpl_arg = print_tmp + 0; emit_tpl();
+    tpl_off = 20; tpl_arg = data_base + 1; emit_tpl();
+    tpl_off = 24; tpl_arg = print_tmp + 1; emit_tpl();
+    tpl_off = 0; tpl_arg = 0; emit_tpl();
+    tpl_off = 24; tpl_arg = print_tmp + 3; emit_tpl();
+    tpl_off = 20; tpl_arg = print_tmp + 0; emit_tpl();
+    tpl_off = 162; tpl_arg = print_tmp + 1; emit_tpl();
+    tpl_off = 104; tpl_arg = 0; emit_tpl();
+    emit_ad = code_len - 1;
+    tpl_off = 0; tpl_arg = 48; emit_tpl();
+    tpl_off = 128; tpl_arg = cout_addr; emit_tpl();
+    tpl_off = 100; tpl_arg = 0; emit_tpl();
+    patch_pos = emit_ad; patch_rel8();
 
     scratch3 = 0;
     while (scratch3 < 4) {
         scratch1 = dec_lo[scratch3];
         scratch2 = dec_hi[scratch3];
-        emit_opcode = 169; emit_arg1 = 0; emit_op1();
-        emit_opcode = 141; emit_arg1 = 2; emit_ptmp();
-        scratch0 = out_addr + code_len;
-        emit_opcode = 56;  emit_op0();
-        emit_opcode = 173; emit_arg1 = 0; emit_ptmp();
-        emit_opcode = 233; emit_arg1 = scratch1; emit_op1();
-        emit_opcode = 141; emit_arg1 = 0; emit_ptmp();
-        emit_opcode = 173; emit_arg1 = 1; emit_ptmp();
-        emit_opcode = 233; emit_arg1 = scratch2; emit_op1();
-        emit_opcode = 141; emit_arg1 = 1; emit_ptmp();
-        emit_opcode = 144; emit_arg1 = 0; emit_op1();
+        tpl_off = 0; tpl_arg = 0; emit_tpl();
+        tpl_off = 24; tpl_arg = print_tmp + 2; emit_tpl();
+        emit_ad = out_addr + code_len;
+        tpl_off = 96; tpl_arg = 0; emit_tpl();
+        tpl_off = 20; tpl_arg = print_tmp + 0; emit_tpl();
+        tpl_off = 8; tpl_arg = scratch1; emit_tpl();
+        tpl_off = 24; tpl_arg = print_tmp + 0; emit_tpl();
+        tpl_off = 20; tpl_arg = print_tmp + 1; emit_tpl();
+        tpl_off = 8; tpl_arg = scratch2; emit_tpl();
+        tpl_off = 24; tpl_arg = print_tmp + 1; emit_tpl();
+        tpl_off = 116; tpl_arg = 0; emit_tpl();
         emit_tmp = code_len - 1;
-        emit_opcode = 238; emit_arg1 = 2; emit_ptmp();
-        emit_opcode = 76;  emit_ad = scratch0; emit_abs1();
+        tpl_off = 166; tpl_arg = print_tmp + 2; emit_tpl();
+        tpl_off = 124; tpl_arg = emit_ad; emit_tpl();
         patch_pos = emit_tmp; patch_rel8();
 
-        emit_opcode = 24;  emit_op0();
-        emit_opcode = 173; emit_arg1 = 0; emit_ptmp();
-        emit_opcode = 105; emit_arg1 = scratch1; emit_op1();
-        emit_opcode = 141; emit_arg1 = 0; emit_ptmp();
-        emit_opcode = 173; emit_arg1 = 1; emit_ptmp();
-        emit_opcode = 105; emit_arg1 = scratch2; emit_op1();
-        emit_opcode = 141; emit_arg1 = 1; emit_ptmp();
+        tpl_off = 92; tpl_arg = 0; emit_tpl();
+        tpl_off = 20; tpl_arg = print_tmp + 0; emit_tpl();
+        tpl_off = 4; tpl_arg = scratch1; emit_tpl();
+        tpl_off = 24; tpl_arg = print_tmp + 0; emit_tpl();
+        tpl_off = 20; tpl_arg = print_tmp + 1; emit_tpl();
+        tpl_off = 4; tpl_arg = scratch2; emit_tpl();
+        tpl_off = 24; tpl_arg = print_tmp + 1; emit_tpl();
 
-        emit_opcode = 173; emit_arg1 = 2; emit_ptmp();
-        emit_opcode = 13;  emit_arg1 = 3; emit_ptmp();
-        emit_opcode = 240; emit_arg1 = 0; emit_op1();
+        tpl_off = 20; tpl_arg = print_tmp + 2; emit_tpl();
+        tpl_off = 162; tpl_arg = print_tmp + 3; emit_tpl();
+        tpl_off = 108; tpl_arg = 0; emit_tpl();
         emit_tmp = code_len - 1;
-        emit_opcode = 169; emit_arg1 = 1; emit_op1();
-        emit_opcode = 141; emit_arg1 = 3; emit_ptmp();
-        emit_opcode = 173; emit_arg1 = 2; emit_ptmp();
-        emit_opcode = 24;  emit_op0();
-        emit_opcode = 105; emit_arg1 = 48; emit_op1();
-        emit_opcode = 32;  emit_ad = cout_addr; emit_abs1();
+        tpl_off = 0; tpl_arg = 1; emit_tpl();
+        tpl_off = 24; tpl_arg = print_tmp + 3; emit_tpl();
+        tpl_off = 20; tpl_arg = print_tmp + 2; emit_tpl();
+        tpl_off = 92; tpl_arg = 0; emit_tpl();
+        tpl_off = 4; tpl_arg = 48; emit_tpl();
+        tpl_off = 128; tpl_arg = cout_addr; emit_tpl();
         patch_pos = emit_tmp; patch_rel8();
         scratch3 = scratch3 + 1;
     }
-    emit_opcode = 173; emit_arg1 = 0; emit_ptmp();
-    emit_opcode = 24;  emit_op0();
-    emit_opcode = 105; emit_arg1 = 48; emit_op1();
-    emit_opcode = 32;  emit_ad = cout_addr; emit_abs1();
-    emit_opcode = 96;  emit_op0();
+    tpl_off = 20; tpl_arg = print_tmp + 0; emit_tpl();
+    tpl_off = 92; tpl_arg = 0; emit_tpl();
+    tpl_off = 4; tpl_arg = 48; emit_tpl();
+    tpl_off = 128; tpl_arg = cout_addr; emit_tpl();
+    tpl_off = 100; tpl_arg = 0; emit_tpl();
 }
 
 export step run {

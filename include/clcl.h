@@ -14,11 +14,11 @@
 #include <string.h>
 
 /* --- Version Macros -------------------------------------------------------- */
-#define CXC_VERSION_STRING       "2.11.9"
+#define CXC_VERSION_STRING       "2.11.10"
 #define CXC_VERSION_MAJOR        2
 #define CXC_VERSION_MINOR        11
-#define CXC_VERSION_PATCH        9
-#define CXC_VERSION_CODE         21109
+#define CXC_VERSION_PATCH        10
+#define CXC_VERSION_CODE         21110
 
 /* --- Classification Macros (SPEC-SUBPROJECTS-001) -------------------------- */
 #define CXC_KIND                 "project"
@@ -106,13 +106,13 @@ static const CodexCLCL g_cxc_clcl = {
     .description = "High-Level Assembler (HLA) & 6502 Substrate Compiler",
     .author = "Luis Espinoza",
     .license = "MIT",
-    .git_commit = "4999165",
+    .git_commit = "547645c",
     .git_branch = "master",
-    .build_date = "2026-12-09",
+    .build_date = "2026-12-10",
     .author_hash = "a0d7e5f35727287c0141c24495340062fb71407dea287b5addf62cdd48966397",
-    .code_hash = "d1acc4f7055f468da43a349e17c5e4fd392a6e34107b1275d3a5f78df525e6da",
-    .project_hash = "3af429410470337560428d40f8c9f49c7fad25b740472dca8ceb071920c42f11",
-    .lineage_hash = "d0d4ecd2bc8101bc7860663dc62864dff3c8fa1cca13e003f3758e54278ccb3f",
+    .code_hash = "190e35d620a04a84c875ce60ede3bd5f71714591b4e0a954c5306246c1f64307",
+    .project_hash = "335191a6b2459ef5eed561b3c8fc621a6803b6f13d040ada0c5415de51f783cf",
+    .lineage_hash = "367557219188d954c8f680f68b949af2a2cfe84298a46a359f5c4f81d94c0d5f",
     .kind = "project",
     .parent_dir = "..",
 };
