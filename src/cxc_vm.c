@@ -398,7 +398,7 @@ int cxc_vm_run_ip(const CxCProgram *prog, uint8_t *ram, int entry_ip, bool verbo
 #ifdef _WIN32
                         Sleep(ms);
 #else
-                        usleep((useconds_t)ms * 1000);
+                        usleep((unsigned int)ms * 1000);
 #endif
                     } else if (coord == 0x0015 || coord == 0xD000 || coord == 0xFDED) {
                         /* putc / io_putc / Rom::cout */

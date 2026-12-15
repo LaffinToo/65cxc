@@ -1,19 +1,14 @@
+
 # ==============================================================================
 # Makefile - 65cxc (Packet-Driven HLA Compiler & MOS 6502/65C02 Engine)
 # ==============================================================================
-# Build, test, and standalone release packaging (zero external tool dependencies)
-# Targets:
-#   all      - Build build/bin/cxc.exe (default)
-#   test     - Run full 20-step standalone verification suite
-#   dist     - Package source (-src-) and binary (-bin-) tarballs to ../release
-#   dist-src - Package clean source archive only
-#   dist-bin - Package platform binary archive with docs and MIT LICENSE
-#   clean    - Remove build artifacts
-# ==============================================================================
 
 # --- Toolchain & Project Metadata ---------------------------------------------
+
 CC ?= gcc
-CFLAGS ?= -std=c99 -Wall -Wextra -Wno-stringop-truncation -g -O2 -Iinclude
+CFLAGS ?= -std=c99 -Wall -Wextra -Wno-stringop-truncation -g -O2 -Iinclude -D_DEFAULT_SOURCE
+CFLAGS += $(EXTRA_CFLAGS)
+
 PROJECT = cxc
 PKG_NAME = 65cxc
 
@@ -24,7 +19,9 @@ else ifeq ($(OS),Windows_NT)
 else
   PLATFORM ?= posix
 endif
+
 # --- Directories & Output Targets ---------------------------------------------
+
 BUILD_DIR ?= build
 BIN_DIR = $(BUILD_DIR)/bin
 OBJ_DIR = $(BUILD_DIR)/obj
@@ -34,23 +31,22 @@ RELEASE_DIR ?= ../release
 TARGET = $(BIN_DIR)/65cxc
 VERSION := $(shell awk -F'[=;#]' '/^[ \t]*version[ \t]*=/{gsub(/[ \t\r]/,"",$$2); print $$2; exit}' clcl.tini)
 
-ifeq ($(OS),Windows_NT)
-  PLATFORM ?= win64
-else
-  PLATFORM ?= posix
-endif
-
 # --- Sources & Object Mapping -------------------------------------------------
-SRCS = src/main.c src/cxc_api.c src/cxc_codegen_lens.c src/cxc_lexer.c src/cxc_optimizer.c src/cxc_packet.c src/cxc_parser.c src/cxc_symbols.c src/cxc_vm.c src/cxc_target_6502.c
+
+SRCS = src/main.c src/cxc_api.c src/cxc_codegen_lens.c src/cxc_lexer.c \
+       src/cxc_optimizer.c src/cxc_packet.c src/cxc_parser.c \
+       src/cxc_symbols.c src/cxc_vm.c src/cxc_target_6502.c
 
 OBJS = $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(SRCS))
 
 # --- Shell & Filesystem Helpers -----------------------------------------------
+
 SHELL := sh
 MKDIR = mkdir -p $(1)
 RM = rm -rf
 
-# --- Build Rules --------------------------------------------------------------
+# --- Build Rules ---------------------------------------------------------------
+
 all: $(TARGET)
 
 $(TARGET): $(OBJS) | $(BIN_DIR)
@@ -74,7 +70,8 @@ $(RELEASE_DIR):
 clean:
 	@$(RM) $(BUILD_DIR)
 
-# --- Release Packaging Rules --------------------------------------------------
+# --- Release Packaging Rules ---------------------------------------------------
+
 dist: dist-src dist-bin
 
 dist-src: | $(RELEASE_DIR)
@@ -91,6 +88,7 @@ dist-bin: $(TARGET) | $(RELEASE_DIR)
 	@$(RM) $(RELEASE_DIR)/$(PKG_NAME)-$(VERSION)-$(PLATFORM)
 
 # --- Standalone Verification Suite --------------------------------------------
+
 test: $(TARGET) | $(TEST_DIR)
 	@echo "--- Test 1: Help screen ---"
 	$(TARGET) --help
