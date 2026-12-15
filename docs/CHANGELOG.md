@@ -2,6 +2,13 @@
 
 All notable changes to the CxC High-Level Assembler (HLA), optimizing compiler, and 6502/65C02 execution engine are documented here.
 
+## [2.11.10] - 2026-12-14
+### Fixed
+- **Strict C99 Desktop Linux (`glibc`) Portability**:
+  - Added `-D_DEFAULT_SOURCE` and `$(EXTRA_CFLAGS)` passthrough to `CFLAGS` in `Makefile` so POSIX/BSD prototypes (`strcasecmp`, `strdup`, `strtok_r`, `fileno`, `usleep`) remain visible under `-std=c99` on desktop Linux distributions.
+  - Added `#include <strings.h>` (guarded by `#ifndef _MSC_VER`) in `src/main.c` and `src/cxc_api.c`.
+  - Replaced `useconds_t` cast with `unsigned int` in `src/cxc_vm.c` for strict C99 compatibility.
+  
 ## [2.11.9] - 2026-12-08
 ### Added & Optimized
 - **Host IR Optimizer (`src/cxc_optimizer.c`)**:
